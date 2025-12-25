@@ -72,6 +72,9 @@ declare module 'express' {
     }
 
     function Router(): Router;
+    // express-level helpers like express.json() and express.static()
+    function json(): any;
+    function static(root: string, options?: any): any;
   }
 
   export = express;
@@ -132,6 +135,18 @@ declare module 'multer' {
   }
 
   export = multer;
+}
+
+// Ensure global Express namespace has Multer type for code referencing global.Express.Multer
+declare global {
+  namespace Express {
+    interface Multer {
+      single(fieldName: string): any;
+      array(fieldName: string, maxCount?: number): any;
+      fields(fields: any[]): any;
+      any(): any;
+    }
+  }
 }
 
 declare module 'nodemailer' {
