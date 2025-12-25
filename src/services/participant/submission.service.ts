@@ -73,8 +73,7 @@ export const getSubmissionById = async (submissionId: string, hackathonId?: stri
                 id, name, leader_id,
                 members:TeamMembers (
                     user:Users (
-                        id, email, role,
-                        Profiles (first_name, last_name)
+                        id, email, role, is_verified
                     )
                 )
             )
@@ -85,13 +84,43 @@ export const getSubmissionById = async (submissionId: string, hackathonId?: stri
         query = query.eq("hackathon_id", hackathonId);
     }
 
-    const { data: submission, error } = await query.maybeSingle();
+    let { data: submission, error } = await query.maybeSingle();
 
     if (error) {
         console.error("Service Error [getSubmissionById]:", error.message);
         throw new Error("Failed to retrieve submission details.");
     }
-    
+
+    // Attach profiles for team members if present
+    try {
+        const members = submission?.team?.members || [];
+        const userIds: string[] = [];
+        members.forEach((m: any) => {
+            const u = m.user || m;
+            if (u && u.id) userIds.push(u.id);
+        });
+
+        if (userIds.length > 0) {
+            const { data: profilesData, error: profilesErr } = await supabase
+                .from('Profiles')
+                .select('user_id, first_name, last_name')
+                .in('user_id', userIds as string[]);
+            const profilesByUser: Record<string, any> = {};
+            if (!profilesErr && profilesData) {
+                profilesData.forEach((p: any) => { profilesByUser[String(p.user_id)] = p; });
+            }
+
+            submission.team.members = members.map((m: any) => {
+                const u = m.user || m;
+                const profile = u && u.id ? (profilesByUser[String(u.id)] || null) : null;
+                return { user: { ...u, profile } };
+            });
+        }
+    } catch (e) {
+        // Non-fatal: if profiles fetch fails, just return submission without profiles
+        console.error('Warning: could not attach member profiles for submission:', (e as any).message || e);
+    }
+
     return submission;
 };
 

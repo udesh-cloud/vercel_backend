@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { createTeam, joinTeam, getMyTeam, getMyTeams, getMyInvitations, acceptInvite, getAllTeamMembers, getMyTeamMembers, removeMember, sendNewInvite, updateTeamDetailsController, getTeamDetailsController, checkInviteStatus, acceptInviteById } from "../../controllers/participant/team.controller";
+import { createTeam, joinTeam, getMyTeam, getMyTeams, getMyInvitations, acceptInvite, getAllTeamMembers, getMyTeamMembers, removeMember, sendNewInvite, updateTeamDetailsController, getTeamDetailsController, checkInviteStatus, acceptInviteById, deleteTeamController } from "../../controllers/participant/team.controller";
 import { leaveTeamController } from "../../controllers/participant/team.controller";
 import { verifyAuthToken } from "../../middlewares/authMiddleware";
 import { requireRole } from "../../middlewares/roleMiddleware";
@@ -31,6 +31,8 @@ router.post("/join", requireRole(['participant']), requireHackathonId, joinTeam)
 // 3. updateTeamDetails (PATCH)
 router.patch("/update", requireRole(['participant']), requireHackathonId, requireParticipantScope, updateTeamDetailsController);
 
+// NOTE: Clients should use PATCH /teams/update which resolves the leader's team server-side.
+
 // Get my current team details
 // router.get("/my-team", getMyTeam);
 
@@ -52,6 +54,9 @@ router.delete("/:teamId/member/remove", requireRole(['participant']), requireHac
 
 // Leave team (current user)
 router.post('/:teamId/leave', requireRole(['participant']), requireHackathonId, requireParticipantScope, leaveTeamController);
+
+// Disband/Delete a team (leader or admin)
+router.delete('/:teamId', requireRole(['participant']), requireHackathonId, requireParticipantScope, deleteTeamController);
 
 // getTeamDetails
 // GET /api/team (for participant's own team)

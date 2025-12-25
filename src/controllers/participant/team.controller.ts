@@ -63,15 +63,14 @@ export const getMyTeams = async (req: AuthenticatedRequest, res: Response): Prom
 
         if (teamIds.length === 0) return res.status(200).json({ teams: [] });
 
-        // 2. Fetch teams with members + profiles + hackathon title
+        // 2. Fetch teams with members (without embedded Profiles) + hackathon title
         const { data: teamsRaw, error: teamsError } = await supabase
             .from('Teams')
             .select(`
                 id, name, hackathon_id, leader_id, is_finalized, verification_status, join_code, description,
                 members:TeamMembers (
                     user:Users (
-                        id, email, role,
-                        profile:Profiles (first_name, last_name, avatar_url)
+                        id, email, role, is_verified
                     )
                 ),
                 hackathon:Hackathons (id, slug, start_date, end_date)
@@ -81,18 +80,67 @@ export const getMyTeams = async (req: AuthenticatedRequest, res: Response): Prom
         if (teamsError) throw teamsError;
 
         // Normalize to expected frontend shape: add boolean `is_verified` and hackathon_title
-        const teams = (teamsRaw || []).map((t: any) => {
-            const vs = t.verification_status;
-            const is_verified = (typeof vs === 'string') ? (vs.toLowerCase() === 'verified' || vs.toLowerCase() === 'true') : Boolean(vs);
-            const hackathon = Array.isArray(t.hackathon) ? t.hackathon[0] : t.hackathon;
-            return {
-                ...t,
-                is_verified,
-                hackathon_title: hackathon?.slug || null,
-                hackathon_phase: hackathon?.current_phase ?? hackathon?.phase ?? null,
-                hackathon_start_date: hackathon?.start_date || null,
-                hackathon_end_date: hackathon?.end_date || null,
-            };
+        const teams = (teamsRaw || []).map((t: any) => ({
+            ...t,
+            is_verified: (typeof t.verification_status === 'string') ? (t.verification_status.toLowerCase() === 'verified' || t.verification_status.toLowerCase() === 'true') : Boolean(t.verification_status),
+            hackathon_title: (Array.isArray(t.hackathon) ? t.hackathon[0] : t.hackathon)?.slug || null,
+            hackathon_phase: (Array.isArray(t.hackathon) ? t.hackathon[0] : t.hackathon)?.current_phase ?? (Array.isArray(t.hackathon) ? t.hackathon[0] : t.hackathon)?.phase ?? null,
+            hackathon_start_date: (Array.isArray(t.hackathon) ? t.hackathon[0] : t.hackathon)?.start_date || null,
+            hackathon_end_date: (Array.isArray(t.hackathon) ? t.hackathon[0] : t.hackathon)?.end_date || null,
+        }));
+
+        // Fetch submission status for each team
+        const { data: submissionsData, error: subError } = await supabase
+            .from('Submissions')
+            .select('team_id, status')
+            .in('team_id', teamIds);
+        
+        const submissionByTeam: Record<string, string> = {};
+        if (!subError && submissionsData) {
+            submissionsData.forEach((s: any) => {
+                // Prioritize 'submitted' status over 'draft'
+                if (!submissionByTeam[s.team_id] || s.status === 'submitted') {
+                    submissionByTeam[s.team_id] = s.status;
+                }
+            });
+        }
+        
+        // Add submission_status to each team
+        (teams as any[]).forEach(team => {
+            team.submission_status = submissionByTeam[team.id] || 'no_submission';
+        });
+
+        // Collect all user_ids from all teams to fetch profiles in one query
+        const memberUserIds: string[] = [];
+        (teams as any[]).forEach(team => {
+            const members = Array.isArray(team.members) ? team.members : [];
+            members.forEach((m: any) => {
+                const u = m.user || m;
+                if (u && u.id) memberUserIds.push(u.id);
+            });
+        });
+
+        // Fetch profiles for all memberUserIds
+        let profilesByUser: Record<string, any> = {};
+        if (memberUserIds.length > 0) {
+            const { data: profilesData, error: profilesErr } = await supabase
+                .from('Profiles')
+                .select('user_id, first_name, last_name, avatar_url')
+                .in('user_id', memberUserIds as string[]);
+            if (!profilesErr && profilesData) {
+                profilesByUser = {};
+                profilesData.forEach((p: any) => { profilesByUser[String(p.user_id)] = p; });
+            }
+        }
+
+        // Attach profile to each member.user as `profile` for backward compatibility
+        (teams as any[]).forEach(team => {
+            const members = Array.isArray(team.members) ? team.members : [];
+            team.members = members.map((m: any) => {
+                const u = m.user || m;
+                const profile = u && u.id ? (profilesByUser[String(u.id)] || null) : null;
+                return { user: { ...u, profile } };
+            });
         });
 
         if (teamsError) throw teamsError;
@@ -118,10 +166,7 @@ export const getMyInvitations = async (req: AuthenticatedRequest, res: Response)
                 team:Teams (
                     id, name, hackathon_id, leader_id,
                     hackathon:Hackathons (id, slug),
-                    leader:Users!Teams_leader_id_fkey (
-                        id, email,
-                        profile:Profiles (first_name, last_name, avatar_url)
-                    )
+                    leader:Users!Teams_leader_id_fkey (id, email)
                 )
             `)
             .eq('email', userEmail)
@@ -129,12 +174,31 @@ export const getMyInvitations = async (req: AuthenticatedRequest, res: Response)
 
         if (invitesError) throw invitesError;
 
+        // Collect leader user ids to fetch profiles
+        const leaderIds: string[] = [];
+        (invites || []).forEach((inv: any) => {
+            const team = Array.isArray(inv.team) ? inv.team[0] : inv.team;
+            const leader = team?.leader ? (Array.isArray(team.leader) ? team.leader[0] : team.leader) : null;
+            if (leader && leader.id) leaderIds.push(leader.id);
+        });
+
+        let leaderProfilesById: Record<string, any> = {};
+        if (leaderIds.length > 0) {
+            const { data: leaderProfiles, error: leaderProfilesErr } = await supabase
+                .from('Profiles')
+                .select('user_id, first_name, last_name, avatar_url')
+                .in('user_id', leaderIds as string[]);
+            if (!leaderProfilesErr && leaderProfiles) {
+                leaderProfiles.forEach((p: any) => { leaderProfilesById[String(p.user_id)] = p; });
+            }
+        }
+
         // Normalize the response to include inviter name and hackathon title at top level
         const normalizedInvites = (invites || []).map((inv: any) => {
             const team = Array.isArray(inv.team) ? inv.team[0] : inv.team;
             const hackathon = team?.hackathon ? (Array.isArray(team.hackathon) ? team.hackathon[0] : team.hackathon) : null;
             const leader = team?.leader ? (Array.isArray(team.leader) ? team.leader[0] : team.leader) : null;
-            const leaderProfile = leader?.profile ? (Array.isArray(leader.profile) ? leader.profile[0] : leader.profile) : null;
+            const leaderProfile = leader ? leaderProfilesById[String(leader.id)] || null : null;
             const inviterName = leaderProfile?.first_name ? `${leaderProfile.first_name} ${leaderProfile.last_name || ''}`.trim() : (leader?.email || 'Team Leader');
 
             return {
@@ -163,12 +227,43 @@ export const getMyInvitations = async (req: AuthenticatedRequest, res: Response)
 export const createTeam = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
   try {
     const userId = req.user!.id;
-        const { name } = req.body;
-        const hackathonId = (req as any).hackathonId;
+        const { name, description } = req.body;
+        // Accept hackathonId from middleware (`req.hackathonId`) or fallback to request body
+        const hackathonId = (req as any).hackathonId || req.body?.hackathonId;
 
-        if (!hackathonId) return res.status(400).json({ message: "Missing required parameter: hackathonId. Provide x-hackathon-id header (middleware required)." });
+        if (!hackathonId) return res.status(400).json({ message: "Missing required parameter: hackathonId. Provide x-hackathon-id header or include hackathonId in request body." });
 
-    if (!name) return res.status(400).json({ message: "Team name is required" });
+        if (!name) return res.status(400).json({ message: "Team name is required" });
+
+        // Prevent a user from creating multiple teams for the same hackathon
+        // 1) fetch all team ids for this hackathon
+        const { data: teamsForHackathon, error: teamsForHackathonErr } = await supabase
+            .from('Teams')
+            .select('id')
+            .eq('hackathon_id', hackathonId);
+
+        if (teamsForHackathonErr) {
+            console.error('[createTeam] failed to load teams for hackathon:', teamsForHackathonErr.message);
+            return res.status(500).json({ message: 'Server Error' });
+        }
+
+        const hackathonTeamIds = (teamsForHackathon || []).map((t: any) => t.id).filter(Boolean);
+        if (hackathonTeamIds.length > 0) {
+            const { data: existingMemberships, error: existingMembershipsErr } = await supabase
+                .from('TeamMembers')
+                .select('team_id')
+                .eq('user_id', userId)
+                .in('team_id', hackathonTeamIds as string[]);
+
+            if (existingMembershipsErr) {
+                console.error('[createTeam] failed to check existing memberships:', existingMembershipsErr.message);
+                return res.status(500).json({ message: 'Server Error' });
+            }
+
+            if (existingMemberships && existingMemberships.length > 0) {
+                return res.status(409).json({ message: 'You are already registered for this hackathon.' });
+            }
+        }
 
         // NOTE: Allow users to create multiple teams. Do not block creation if they belong to other teams.
 
@@ -181,6 +276,7 @@ export const createTeam = async (req: AuthenticatedRequest, res: Response): Prom
             .insert([
                 {
                     name,
+                    description: description || null,
                     join_code: joinCode,
                     leader_id: userId,
                     hackathon_id: hackathonId,
@@ -235,25 +331,38 @@ export const joinTeam = async (req: AuthenticatedRequest, res: Response): Promis
 
     if (!joinCode) return res.status(400).json({ message: "Join code is required" });
 
-    // A. Find the team by code
-    const { data: team, error: teamError } = await supabase
-      .from("Teams")
-      .select("id, name, is_finalized")
-      .eq("join_code", joinCode)
-      .single();
+        // A. Find the team by code (also get hackathon context)
+        const { data: team, error: teamError } = await supabase
+            .from("Teams")
+            .select("id, name, is_finalized, hackathon_id")
+            .eq("join_code", joinCode)
+            .single();
 
     if (teamError || !team) return res.status(404).json({ message: "Invalid join code" });
 
     if (team.is_finalized) return res.status(409).json({ message: "Team is already full." });
 
-    // B. Check if user is already in ANY team
-    const { data: existingMembership } = await supabase
-      .from("TeamMembers")
-      .select("team_id")
-      .eq("user_id", userId)
-      .single();
+        // B. Check if user is already in a team for THIS hackathon
+        const { data: teamsSameHackathon, error: teamsSameHackathonErr } = await supabase
+            .from('Teams')
+            .select('id')
+            .eq('hackathon_id', team.hackathon_id);
 
-    if (existingMembership) return res.status(409).json({ message: "You are already in a team." });
+        if (teamsSameHackathonErr) {
+            console.error('[joinTeam] failed to fetch teams for hackathon:', teamsSameHackathonErr.message);
+            return res.status(500).json({ message: 'Server Error' });
+        }
+
+        const teamIdsForHackathon = (teamsSameHackathon || []).map((t: any) => t.id).filter(Boolean);
+        if (teamIdsForHackathon.length > 0) {
+            const { data: existingMemberships } = await supabase
+                .from('TeamMembers')
+                .select('team_id')
+                .eq('user_id', userId)
+                .in('team_id', teamIdsForHackathon as string[]);
+
+            if (existingMemberships && existingMemberships.length > 0) return res.status(409).json({ message: 'You are already in a team for this hackathon.' });
+        }
 
     // C. Check current member count
     const { count } = await supabase
@@ -303,15 +412,14 @@ export const getMyTeam = async (req: AuthenticatedRequest, res: Response): Promi
             return res.status(200).json({ message: "User is not in a team", team: null });
         }
 
-        // 2. Fetch full team details + members + profiles
+        // 2. Fetch full team details + members (without embedded Profiles)
           const { data: team, error: teamError } = await supabase
               .from("Teams")
               .select(`
                   *,
                   members:TeamMembers (
                       user:Users (
-                          id, email, role,
-                          profile:Profiles (first_name, last_name, avatar_url)
+                          id, email, role, is_verified
                       )
                   )
               `)
@@ -319,6 +427,31 @@ export const getMyTeam = async (req: AuthenticatedRequest, res: Response): Promi
               .single();
 
         if (teamError) throw teamError;
+
+        // Fetch profiles for all members and attach as `profile` on each member.user
+        const memberUserIds: string[] = [];
+        const members = Array.isArray(team.members) ? team.members : [];
+        members.forEach((m: any) => {
+            const u = m.user || m;
+            if (u && u.id) memberUserIds.push(u.id);
+        });
+
+        if (memberUserIds.length > 0) {
+            const { data: profilesData, error: profilesErr } = await supabase
+                .from('Profiles')
+                .select('user_id, first_name, last_name, avatar_url')
+                .in('user_id', memberUserIds as string[]);
+            const profilesByUser: Record<string, any> = {};
+            if (!profilesErr && profilesData) {
+                profilesData.forEach((p: any) => { profilesByUser[String(p.user_id)] = p; });
+            }
+
+            team.members = members.map((m: any) => {
+                const u = m.user || m;
+                const profile = u && u.id ? (profilesByUser[String(u.id)] || null) : null;
+                return { user: { ...u, profile } };
+            });
+        }
 
         return res.status(200).json({ team });
 
@@ -381,6 +514,51 @@ export const sendNewInvite = async (req: AuthenticatedRequest, res: Response): P
              return res.status(409).json({ message: error.message });
         }
         return res.status(500).json({ message: "Server Error", error: error.message });
+    }
+};
+
+// DELETE /api/teams/:teamId - disband team (leader or admin)
+export const deleteTeamController = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
+    try {
+        const userId = req.user!.id;
+        const { teamId } = req.params as { teamId?: string };
+
+        if (!teamId) return res.status(400).json({ message: 'Team ID is required' });
+
+        // Fetch team to verify leader or admin
+        const { data: teamRec, error: teamErr } = await supabase.from('Teams').select('id, leader_id').eq('id', teamId).maybeSingle();
+        if (teamErr) {
+            console.error('[deleteTeam] failed to fetch team:', teamErr.message);
+            return res.status(500).json({ message: 'Server Error' });
+        }
+        if (!teamRec) return res.status(404).json({ message: 'Team not found' });
+
+        // Only the team leader can disband
+        if (String(teamRec.leader_id) !== String(userId)) {
+            return res.status(403).json({ message: 'Only the team leader can disband the team' });
+        }
+
+        // Delete related team members
+        const { error: delMembersErr } = await supabase.from('TeamMembers').delete().eq('team_id', teamId);
+        if (delMembersErr) {
+            console.error('[deleteTeam] failed to delete team members:', delMembersErr.message);
+            return res.status(500).json({ message: 'Server Error' });
+        }
+
+        // Delete invitations related to this team
+        await supabase.from('TeamInvitations').delete().eq('team_id', teamId);
+
+        // Delete the team record
+        const { error: delTeamErr } = await supabase.from('Teams').delete().eq('id', teamId);
+        if (delTeamErr) {
+            console.error('[deleteTeam] failed to delete team:', delTeamErr.message);
+            return res.status(500).json({ message: 'Server Error' });
+        }
+
+        return res.status(200).json({ message: 'Team disbanded successfully' });
+    } catch (error: any) {
+        console.error('Delete Team Error:', error.message);
+        return res.status(500).json({ message: 'Server Error', error: error.message });
     }
 };
     
@@ -573,12 +751,28 @@ export const updateTeamDetailsController = async (req: AuthenticatedRequest, res
         const userId = req.user!.id;
         const updates = req.body;
 
-        // A. Security Check: Find team and ensure requester is the Leader
-        const { data: team } = await supabase.from("Teams").select("id, leader_id").eq("leader_id", userId).single();
+        // A. Security Check: Prefer using teamId determined by requireParticipantScope middleware
+        const providedTeamId = (req as any).teamId as string | undefined;
+        let team: any = null;
 
-        if (!team) {
-            // User is either not a leader or doesn't have a team
-            return res.status(403).json({ message: "Forbidden. Only the Team Leader can update team details." });
+        if (providedTeamId) {
+            const { data: teamData, error: teamErr } = await supabase.from('Teams').select('id, leader_id').eq('id', providedTeamId).maybeSingle();
+            if (teamErr) {
+                console.error('[updateTeamDetails] team lookup error by teamId:', teamErr.message);
+                return res.status(500).json({ message: 'Server Error' });
+            }
+            team = teamData || null;
+            // If team exists but leader doesn't match, forbid
+            if (!team || String(team.leader_id) !== String(userId)) {
+                return res.status(403).json({ message: 'Forbidden. Only the Team Leader can update team details.' });
+            }
+        } else {
+            // Fallback: find a team where this user is leader
+            const { data: leaderTeam } = await supabase.from('Teams').select('id, leader_id').eq('leader_id', userId).maybeSingle();
+            if (!leaderTeam) {
+                return res.status(403).json({ message: 'Forbidden. Only the Team Leader can update team details.' });
+            }
+            team = leaderTeam;
         }
 
         // B. Call Service
@@ -677,8 +871,7 @@ export const getTeamDetailsController = async (req: AuthenticatedRequest, res: R
                 id, name, leader_id, verification_status, join_code, description, hackathon_id,
                 members:TeamMembers (
                     user:Users (
-                        id, email, role,
-                        Profiles (first_name, last_name, avatar_url, bio, github_url, linkedin_url, phone)
+                        id, email, role, is_verified
                     )
                 ),
                 hackathon:Hackathons (id, slug, start_date, end_date)
@@ -687,9 +880,35 @@ export const getTeamDetailsController = async (req: AuthenticatedRequest, res: R
             .maybeSingle();
 
         if (teamError || !team) {
-            // Log the error to your console for RLS policy issues (usually 404 in Supabase)
             console.error('[getTeamDetails] TEAM FETCH ERROR:', teamError?.message, 'team:', team);
             return res.status(404).json({ message: "Team not found." });
+        }
+
+        // Attach profiles for members
+        try {
+            const members = Array.isArray(team.members) ? team.members : [];
+            const userIds: string[] = [];
+            members.forEach((m: any) => {
+                const u = m.user || m;
+                if (u && u.id) userIds.push(u.id);
+            });
+
+            if (userIds.length > 0) {
+                const { data: profilesData, error: profilesErr } = await supabase
+                    .from('Profiles')
+                    .select('user_id, first_name, last_name, avatar_url, bio, github_url, linkedin_url, phone')
+                    .in('user_id', userIds as string[]);
+                const profilesByUser: Record<string, any> = {};
+                if (!profilesErr && profilesData) profilesData.forEach((p: any) => { profilesByUser[String(p.user_id)] = p; });
+
+                team.members = members.map((m: any) => {
+                    const u = m.user || m;
+                    const profile = u && u.id ? (profilesByUser[String(u.id)] || null) : null;
+                    return { user: { ...u, profile } };
+                });
+            }
+        } catch (e) {
+            console.error('Warning: could not attach member profiles in getTeamDetails:', (e as any).message || e);
         }
 
         return res.status(200).json({ team });

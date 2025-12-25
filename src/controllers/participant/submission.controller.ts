@@ -16,27 +16,50 @@ export const uploadMiddleware = multer({
 }).single('zipFile'); // Assuming the frontend field name is 'zipFile'
 
 
-const getTeamMembershipDetails = async (userId: string): Promise<{ teamId: string, leaderId: string } | null> => {
-    // 1. Find the team the user belongs to
-    const { data: membership } = await supabase
+const getTeamMembershipDetails = async (userId: string, hackathonId?: string): Promise<{ teamId: string, leaderId: string } | null> => {
+    // 1. Find the team the user belongs to for the specified hackathon
+    let query = supabase
         .from("TeamMembers")
-        .select("team_id")
-        .eq("user_id", userId)
-        .maybeSingle();
-    
-    if (!membership) return null;
+        .select("team_id, team:Teams (id, leader_id, hackathon_id)")
+        .eq("user_id", userId);
 
-    // 2. Get the Leader ID for that team
-    const { data: team } = await supabase
-        .from("Teams")
-        .select("leader_id")
-        .eq("id", membership.team_id)
-        .maybeSingle();
-        
-    if (!team) return null;
+    const { data: memberships, error } = await query;
+    
+    if (error) {
+        console.error('[getTeamMembershipDetails] DB error:', error.message);
+        return null;
+    }
+
+    if (!memberships || memberships.length === 0) {
+        console.log('[getTeamMembershipDetails] No memberships found for user:', userId);
+        return null;
+    }
+
+    // Find membership for the specific hackathon if hackathonId is provided
+    let match: any = null;
+    if (hackathonId) {
+        match = memberships.find((m: any) => {
+            const team = Array.isArray(m.team) ? m.team[0] : m.team;
+            return team && String(team.hackathon_id) === String(hackathonId);
+        });
+    } else {
+        // Fallback to first membership if no hackathonId specified
+        match = memberships[0];
+    }
+    
+    if (!match) {
+        console.log('[getTeamMembershipDetails] No matching membership for hackathon:', hackathonId, 'user:', userId);
+        return null;
+    }
+
+    const team = Array.isArray(match.team) ? match.team[0] : match.team;
+    if (!team) {
+        console.log('[getTeamMembershipDetails] Team data not found for membership:', match);
+        return null;
+    }
 
     return { 
-        teamId: membership.team_id, 
+        teamId: match.team_id, 
         leaderId: team.leader_id 
     };
 };
@@ -75,10 +98,26 @@ export const handleSubmissionDraft = async (req: AuthenticatedRequest, res: Resp
         }
 
         // A. Security Check: Use the consolidated helper
-        const details = await getTeamMembershipDetails(userId); // returns { teamId: string, leaderId: string }
+        const details = await getTeamMembershipDetails(userId, hackathonId); // returns { teamId: string, leaderId: string }
         
         if (!details) {
             return res.status(403).json({ message: "Forbidden. You must belong to a team to create a submission." });
+        }
+        // --- NEW: Ensure the team is verified before allowing submissions ---
+        const { data: teamRecord, error: teamErr } = await supabase
+            .from('Teams')
+            .select('verification_status')
+            .eq('id', details.teamId)
+            .maybeSingle();
+
+        if (teamErr) {
+            console.error('[Submission Draft] Failed to fetch team verification:', teamErr.message);
+            return res.status(500).json({ message: 'Server Error while checking team verification.' });
+        }
+
+        const teamVerified = (teamRecord && (typeof teamRecord.verification_status === 'string' ? teamRecord.verification_status.toLowerCase() === 'verified' : Boolean(teamRecord.verification_status)));
+        if (!teamVerified) {
+            return res.status(403).json({ message: 'Forbidden. Only verified teams can create submissions.' });
         }
         
         if (!title) {
@@ -146,10 +185,26 @@ export const finalizeSubmission = async (req: AuthenticatedRequest, res: Respons
         const submissionId = req.params.id;
 
         // A. Security Check: Find team and verify ownership / role
-        const details = await getTeamMembershipDetails(userId);
+        const details = await getTeamMembershipDetails(userId, hackathonId);
         
         if (!details) {
             return res.status(403).json({ message: "Forbidden. You must belong to a team to finalize submissions." });
+        }
+        // Ensure the team is verified before finalizing
+        const { data: teamRecord2, error: teamErr2 } = await supabase
+            .from('Teams')
+            .select('verification_status')
+            .eq('id', details.teamId)
+            .maybeSingle();
+
+        if (teamErr2) {
+            console.error('[Submission Finalize] Failed to fetch team verification:', teamErr2.message);
+            return res.status(500).json({ message: 'Server Error while checking team verification.' });
+        }
+
+        const teamVerified2 = (teamRecord2 && (typeof teamRecord2.verification_status === 'string' ? teamRecord2.verification_status.toLowerCase() === 'verified' : Boolean(teamRecord2.verification_status)));
+        if (!teamVerified2) {
+            return res.status(403).json({ message: 'Forbidden. Only verified teams can finalize submissions.' });
         }
         
         // --- CRITICAL CHECK: ONLY LEADER CAN SUBMIT ---
@@ -208,21 +263,35 @@ export const getSubmissionDetails = async (req: AuthenticatedRequest, res: Respo
         }
 
         // 3. For non-public submissions, only allow admin/judge or team members
-        const details = await getTeamMembershipDetails(req.user!.id);
+        // Ensure we check membership for the submission's hackathon to avoid matching a different team
+        const details = await getTeamMembershipDetails(req.user!.id, submission.hackathon_id);
 
         // DEBUG: log membership details and submission team for troubleshooting
         console.log('[Submission Details Debug] userId:', req.user!.id, 'userRole:', req.user!.role);
         console.log('[Submission Details Debug] team membership details:', details);
         console.log('[Submission Details Debug] submission.team_id:', submission.team_id);
-        const isAdminOrJudge = req.user!.role !== 'participant';
 
-        if (!isAdminOrJudge && (!details || !details.teamId)) {
-            return res.status(403).json({ message: 'Forbidden. You must be an admin, judge, or team member.' });
+        const role = req.user!.role;
+        const isAdmin = role === 'admin';
+        const isJudge = role === 'judge';
+
+        // Admins can view any submission. Judges may only view submissions after admin acceptance.
+        if (isJudge) {
+            const allowedForJudges = ['accepted', 'published', 'public'];
+            const statusNormalized = (submission.status || '').toString().toLowerCase();
+            if (!allowedForJudges.includes(statusNormalized)) {
+                return res.status(403).json({ message: 'Forbidden. This submission is not yet accepted for judging.' });
+            }
         }
 
-        // Final security check for participants: Must be their team
-        if (!isAdminOrJudge && submission.team_id !== details!.teamId) {
-            return res.status(403).json({ message: 'Forbidden. You can only view your own team\'s submission.' });
+        // Participants must be members of the team to view non-public submissions
+        if (!isAdmin && !isJudge) {
+            if (!details || !details.teamId) {
+                return res.status(403).json({ message: 'Forbidden. You must be an admin, judge, or team member.' });
+            }
+            if (submission.team_id !== details!.teamId) {
+                return res.status(403).json({ message: 'Forbidden. You can only view your own team\'s submission.' });
+            }
         }
 
         return res.status(200).json({ submission });
@@ -249,14 +318,14 @@ export const updateSubmissionDetailsController = async (req: AuthenticatedReques
         }
         
         // A. Security Check: Only Team Leaders can update submissions
-        const details = await getTeamMembershipDetails(userId);
+        const hackathonId = (req as any).hackathonId;
+        const details = await getTeamMembershipDetails(userId, hackathonId);
         
         if (!details || userId !== details.leaderId) {
             return res.status(403).json({ message: "Forbidden. Only the Team Leader can update submission details." });
         }
 
         // B. Check Submission Status: Cannot edit finalized submissions
-        const hackathonId = (req as any).hackathonId;
         const { data: currentSubmission } = await supabase
             .from("Submissions")
             .select("status")

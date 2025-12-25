@@ -1,7 +1,8 @@
 import { supabase } from "../../lib/supabaseClient";
+import { sendSubmissionStatusNotification, sendSubmissionStatusToTeam } from "../participant/notification.service";
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
-import { sendEmail } from "../../utils/email";
+import { sendEmail, sendTemplateEmail } from "../../utils/email";
 import crypto from 'crypto';
 import redisClient  from '../../lib/redisClient';
 import cron from 'node-cron';
@@ -48,22 +49,42 @@ export const createJudgeAccount = async (email: string, firstName: string, lastN
     }
 
     // 4. Send Invitation Email
-    const inviteLink = `http://localhost:3000/reset-password?token=${inviteToken}`;
-    
+    const rawFrontendUrl = process.env.FRONTEND_URL || '';
+    const frontendBase = rawFrontendUrl && !rawFrontendUrl.includes('localhost') ? rawFrontendUrl.replace(/\/$/, '') : '';
+    const inviteLink = frontendBase ? `${frontendBase}/reset-password?token=${inviteToken}` : '';
+
     try {
-        await sendEmail({
+        await sendTemplateEmail({
             to: email,
             subject: "Invitation to Judge at Nextor Hackathon",
-            html: `
-                <h3>Hello ${firstName},</h3>
+            title: 'Invitation to Judge',
+            bodyHtml: `
+                <p>Hello ${firstName},</p>
                 <p>You have been invited to join the Nextor Hackathon as a Judge.</p>
-                <p>Please click the link below to set your password and activate your account:</p>
-                <a href="${inviteLink}">Accept Invitation & Set Password</a>
-                <p>This link is valid for 24 hours.</p>
-            `
+                <p>Please click the button below to set your password and activate your account. This link is valid for 24 hours.</p>
+                ${!frontendBase ? '<p><em>NOTE: No frontend URL is configured on the server, so a direct invite link was not included. Please set FRONTEND_URL in the environment to enable invite links.</em></p>' : ''}
+            `,
+            buttonText: 'Click here',
+            ...(inviteLink ? { buttonUrl: inviteLink } : {}),
+            textFallback: inviteLink ? `Click the button in this email to accept the invitation.` : 'No invite link available. Contact your administrator.'
         });
     } catch (emailError) {
         console.error("Warning: Account created but email failed.", emailError);
+    }
+
+    // 5. Persist Invitation record to DB so judges can accept/reject later
+    try {
+        const { data: inviteRow, error: inviteErr } = await supabase
+            .from('JudgeInvitations')
+            .insert([{ judge_id: user.id, hackathon_id: hackathonId || null, status: 'pending', created_at: new Date().toISOString(), invite_token: inviteToken }])
+            .select()
+            .single();
+
+        if (inviteErr) {
+            console.error('Warning: Failed to persist JudgeInvitation row:', inviteErr.message);
+        }
+    } catch (persistErr: any) {
+        console.error('Warning: Exception while persisting JudgeInvitation:', persistErr?.message || String(persistErr));
     }
 
     // Note: JudgeAssignments table requires team_id (links judge to team, not hackathon directly)
@@ -84,13 +105,10 @@ export const getJudgesList = async (page: number, limit: number, hackathonId?: s
     const offset = (page - 1) * limit;
     console.debug('[getJudgesList] page=', page, 'limit=', limit, 'hackathonId=', hackathonId);
 
-    // Fetch all judges with their profile
+    // Fetch judges (without embedded Profiles)
     const { data: users, error: userError, count: totalCount } = await supabase
         .from('Users')
-        .select(`
-            id, email, role, is_active, created_at,
-            profile:Profiles!inner (first_name, last_name)
-        `, { count: 'exact' })
+        .select('id, email, role, is_active, created_at', { count: 'exact' })
         .eq('role', 'judge')
         .range(offset, offset + limit - 1)
         .order('created_at', { ascending: true });
@@ -123,8 +141,19 @@ export const getJudgesList = async (page: number, limit: number, hackathonId?: s
         assignmentMap.set(jid, (assignmentMap.get(jid) || 0) + 1);
     });
 
+    // Fetch profiles for these users and merge
+    const userIds = (users || []).map((u: any) => u.id).filter(Boolean);
+    let profileMap: Record<string, any> = {};
+    if (userIds.length > 0) {
+        const { data: profilesData, error: profilesErr } = await supabase
+            .from('Profiles')
+            .select('user_id, first_name, last_name')
+            .in('user_id', userIds as string[]);
+        if (!profilesErr && profilesData) profilesData.forEach((p: any) => { profileMap[String(p.user_id)] = p; });
+    }
+
     const judges = (users || []).map((user: any) => {
-        const profile = user?.profile ? (Array.isArray(user.profile) ? user.profile[0] : user.profile) : null;
+        const profile = profileMap[String(user.id)] || null;
         return {
             id: user.id,
             email: user.email,
@@ -133,8 +162,25 @@ export const getJudgesList = async (page: number, limit: number, hackathonId?: s
             isActive: user.is_active,
             dateAdded: user.created_at,
             assignmentLoad: assignmentMap.get(user.id) || 0,
+            hasAcceptedInvitation: false,
         };
     });
+
+    // Determine which judges have accepted invitations so UI can filter assignable judges
+    if (userIds.length > 0) {
+        try {
+            const { data: acceptedInvites } = await supabase
+                .from('JudgeInvitations')
+                .select('judge_id')
+                .eq('status', 'accepted')
+                .in('judge_id', userIds as string[]);
+
+            const acceptedSet = new Set((acceptedInvites || []).map((r: any) => String(r.judge_id)));
+            judges.forEach((j: any) => { j.hasAcceptedInvitation = acceptedSet.has(String(j.id)); });
+        } catch (e: any) {
+            console.warn('Could not fetch accepted invitation statuses:', e?.message || String(e));
+        }
+    }
 
     return { judges, totalCount };
 };
@@ -148,6 +194,18 @@ export const getJudgesList = async (page: number, limit: number, hackathonId?: s
  * and triggering an administrative password reset.
  */
 export const updateJudgeAccount = async (judgeId: string, payload: any): Promise<any> => {
+    // Normalize common frontend payload shapes (accept snake_case or camelCase)
+    const normalizedPayload: any = { ...(payload || {}) };
+    if (normalizedPayload.is_active !== undefined && normalizedPayload.isActive === undefined) {
+        normalizedPayload.isActive = normalizedPayload.is_active;
+        delete normalizedPayload.is_active;
+    }
+    // Allow `resetPassword` or `reset_password`
+    if (normalizedPayload.reset_password !== undefined && normalizedPayload.resetPassword === undefined) {
+        normalizedPayload.resetPassword = normalizedPayload.reset_password;
+        delete normalizedPayload.reset_password;
+    }
+
     // --- 1. Prepare Update Payloads ---
     const userUpdate: any = {};
     const profileUpdate: any = {};
@@ -156,23 +214,23 @@ export const updateJudgeAccount = async (judgeId: string, payload: any): Promise
     let isEmailChanging = false;
     let isPasswordResetting = false;
 
-    if (payload.resetPassword === true) {
+    if (normalizedPayload.resetPassword === true) {
         isPasswordResetting = true;
-        delete payload.resetPassword;
+        delete normalizedPayload.resetPassword;
     }
 
-    if (payload.email) {
+    if (normalizedPayload.email) {
         isEmailChanging = true;
-        const newEmail = payload.email;
+        const newEmail = normalizedPayload.email;
         const emailChangeToken = crypto.randomBytes(32).toString('hex');
         userUpdate.pending_email = newEmail;
         userUpdate.email_change_token = emailChangeToken;
-        delete payload.email;
+        delete normalizedPayload.email;
     }
 
-    if (payload.isActive !== undefined) userUpdate.is_active = payload.isActive;
-    if (payload.firstName) profileUpdate.first_name = payload.firstName;
-    if (payload.lastName) profileUpdate.last_name = payload.lastName;
+    if (normalizedPayload.isActive !== undefined) userUpdate.is_active = normalizedPayload.isActive;
+    if (normalizedPayload.firstName) profileUpdate.first_name = normalizedPayload.firstName;
+    if (normalizedPayload.lastName) profileUpdate.last_name = normalizedPayload.lastName;
 
     // Execute updates if present
     if (Object.keys(userUpdate).length > 0) updates.push(supabase.from('Users').update(userUpdate).eq('id', judgeId));
@@ -204,17 +262,18 @@ export const updateJudgeAccount = async (judgeId: string, payload: any): Promise
                 console.error('Redis Error [updateJudgeAccount - set reset token]:', rErr.message);
             }
 
-            const resetLink = `http://localhost:3000/reset-password?token=${resetToken}`;
+            const rawFrontendUrl = process.env.FRONTEND_URL || '';
+            const frontendBase = rawFrontendUrl && !rawFrontendUrl.includes('localhost') ? rawFrontendUrl.replace(/\/$/, '') : '';
+            const resetLink = frontendBase ? `${frontendBase}/reset-password?token=${resetToken}` : '';
             try {
-                await sendEmail({
+                await sendTemplateEmail({
                     to: currentUser.email,
                     subject: 'Password Reset Requested by Administrator',
-                    html: `
-                        <h3>Password Reset Request</h3>
-                        <p>An administrator has requested a password reset for your account.</p>
-                        <p>Please click the link below to set a new password:</p>
-                        <a href="${resetLink}">Set New Password</a>
-                    `
+                    title: 'Password Reset Request',
+                    bodyHtml: `<p>An administrator has requested a password reset for your account.</p><p>Please click the button below to set a new password.</p>${!frontendBase ? '<p><em>NOTE: No frontend URL is configured on the server, so a direct reset link was not included. Please set FRONTEND_URL in the environment to enable reset links.</em></p>' : ''}`,
+                    buttonText: 'Click here',
+                    ...(resetLink ? { buttonUrl: resetLink } : {}),
+                    textFallback: resetLink ? `Click the button in this email to set a new password.` : 'No reset link available. Contact your administrator.'
                 });
                 finalMessage += ' Password reset email sent.';
             } catch (emailErr: any) {
@@ -240,7 +299,7 @@ export const getTeamsListAdmin = async (page: number, limit: number, filters: an
 
     let query = supabase
         .from("Teams")
-        .select("id, name, city, verification_status, created_at,\n            leader:Users!leader_id (\n                profile:Profiles (first_name, last_name)\n            ),\n            memberCount:TeamMembers(count)", { count: 'exact' });
+        .select("id, name, city, verification_status, created_at, leader:Users!leader_id(id,email), memberCount:TeamMembers(count)", { count: 'exact' });
 
     // 1. Apply Filters
     if (filters.status) {
@@ -270,8 +329,25 @@ export const getTeamsListAdmin = async (page: number, limit: number, filters: an
     }
     
     // 4. Format the output (simplify nested joins)
+    // Collect leader ids to fetch profiles
+    const leaderIds: string[] = [];
+    (teams || []).forEach((team: any) => {
+        const leader = team?.leader ? (Array.isArray(team.leader) ? team.leader[0] : team.leader) : null;
+        if (leader && leader.id) leaderIds.push(leader.id);
+    });
+
+    let leaderProfilesById: Record<string, any> = {};
+    if (leaderIds.length > 0) {
+        const { data: leaderProfiles, error: leaderProfilesErr } = await supabase
+            .from('Profiles')
+            .select('user_id, first_name, last_name')
+            .in('user_id', leaderIds as string[]);
+        if (!leaderProfilesErr && leaderProfiles) leaderProfiles.forEach((p: any) => { leaderProfilesById[String(p.user_id)] = p; });
+    }
+
     const formattedTeams = (teams || []).map((team: any) => {
         const leader = team?.leader ? (Array.isArray(team.leader) ? team.leader[0] : team.leader) : null;
+        const leaderProfile = leader ? leaderProfilesById[String(leader.id)] || null : null;
 
         return {
             id: team.id,
@@ -279,8 +355,8 @@ export const getTeamsListAdmin = async (page: number, limit: number, filters: an
             city: team.city,
             verificationStatus: team.verification_status,
             dateCreated: team.created_at,
-            leaderName: leader ? `${leader.profile?.first_name || ''} ${leader.profile?.last_name || ''}`.trim() : null,
-            memberCount: team.memberCount?.[0]?.count || 0,        
+            leaderName: leaderProfile ? `${leaderProfile.first_name || ''} ${leaderProfile.last_name || ''}`.trim() : (leader?.email || null),
+            memberCount: team.memberCount?.[0]?.count || 0,
         };
     });
 
@@ -297,7 +373,20 @@ export const getTeamProfileAdmin = async (teamId: string, hackathonId?: string):
     // excludes the team when members are absent.
     let query = supabase
         .from("Teams")
-        .select("id, name, city, verification_status, project_category, created_at, admin_notes,\n            members:TeamMembers(\n                user:Users!user_id(id, email, role, profile:Profiles(first_name, last_name, avatar_url)),\n                joined_at\n            ),\n            submissions:Submissions(\n                id, status, submitted_at, repo_url\n            ),\n            assignments:JudgeAssignments(\n                judge:Users!judge_id(profile:Profiles(first_name, last_name))\n            ),\n            evaluations:Evaluations(\n                id, status, score_innovation, score_feasibility, score_execution, score_presentation, comments\n            )")
+        .select(`id, name, city, verification_status, project_category, created_at, admin_notes,
+            members:TeamMembers(
+                user:Users!user_id(id, email, role),
+                joined_at
+            ),
+            submissions:Submissions(
+                id, status, submitted_at, repo_url
+            ),
+            assignments:JudgeAssignments(
+                judge:Users!judge_id(id, email)
+            ),
+            evaluations:Evaluations(
+                id, status, score_innovation, score_feasibility, score_execution, score_presentation, comments
+            )`)
         .eq("id", teamId);
 
     if (hackathonId) query = query.eq('hackathon_id', hackathonId);
@@ -323,13 +412,34 @@ export const getTeamProfileAdmin = async (teamId: string, hackathonId?: string):
     if (!team) return null;
 
     // 2. Simple reformatting (e.g., pulling members/assignment data up)
+    // Collect member and judge user ids to fetch profiles in one go
+    const memberUserIds: string[] = [];
+    const judgeUserIds: string[] = [];
+    (team.members || []).forEach((m: any) => {
+        const user = m?.user ? (Array.isArray(m.user) ? m.user[0] : m.user) : null;
+        if (user && user.id) memberUserIds.push(user.id);
+    });
+    (team.assignments || []).forEach((a: any) => {
+        const judge = a?.judge ? (Array.isArray(a.judge) ? a.judge[0] : a.judge) : null;
+        if (judge && judge.id) judgeUserIds.push(judge.id);
+    });
+
+    const profileIds = Array.from(new Set([...memberUserIds, ...judgeUserIds]));
+    let profilesByUser: Record<string, any> = {};
+    if (profileIds.length > 0) {
+        const { data: profilesData, error: profilesErr } = await supabase
+            .from('Profiles')
+            .select('user_id, first_name, last_name, avatar_url')
+            .in('user_id', profileIds as string[]);
+        if (!profilesErr && profilesData) profilesData.forEach((p: any) => { profilesByUser[String(p.user_id)] = p; });
+    }
+
     const formattedTeam = {
         ...team,
         members: (team.members || []).map((m: any) => {
-            // TeamMembers row with nested user and profile
             const memberRow = m || {};
             const user = memberRow.user ? (Array.isArray(memberRow.user) ? memberRow.user[0] : memberRow.user) : null;
-            const profile = user?.profile ? (Array.isArray(user.profile) ? user.profile[0] : user.profile) : null;
+            const profile = user ? (profilesByUser[String(user.id)] || null) : null;
             return {
                 userId: user?.id || null,
                 email: user?.email || null,
@@ -342,7 +452,8 @@ export const getTeamProfileAdmin = async (teamId: string, hackathonId?: string):
         }),
         assignedJudges: (team.assignments || []).map((a: any) => {
             const judge = a?.judge ? (Array.isArray(a.judge) ? a.judge[0] : a.judge) : null;
-            return judge ? `${judge.profile?.first_name || ''} ${judge.profile?.last_name || ''}`.trim() : null;
+            const profile = judge ? (profilesByUser[String(judge.id)] || null) : null;
+            return profile ? `${profile.first_name || ''} ${profile.last_name || ''}`.trim() : null;
         }),
         totalEvaluations: Array.isArray(team.evaluations) ? team.evaluations.length : 0,
     };
@@ -453,13 +564,12 @@ export const verifyTeamAdmin = async (teamId: string, action: 'approve' | 'rejec
         console.log("[EMAIL SERVICE] Sending team status update to " + recipientEmails.length + " recipients...");
 
         const emailPromises = recipientEmails.map((email: string) => 
-            sendEmail({
+            sendTemplateEmail({
                 to: email,
                 subject: "Team Status Update: " + newStatus.toUpperCase(),
-                html: "<h3>" + notificationMessage + "</h3>" +
-                    "<p>Your team's registration status has been officially updated by the administration.</p>" +
-                    "<p>Status: <strong>" + newStatus.toUpperCase() + "</strong></p>" +
-                    "<p>If you have any questions, please contact the hackathon support team.</p>"
+                title: 'Team Status Update',
+                bodyHtml: `<h3>${notificationMessage}</h3><p>Your team's registration status has been officially updated by the administration.</p><p>Status: <strong>${newStatus.toUpperCase()}</strong></p><p>If you have any questions, please contact the hackathon support team.</p>`,
+                textFallback: `${notificationMessage} - Status: ${newStatus.toUpperCase()}`
             })
         );
         
@@ -740,7 +850,8 @@ export const getSubmissionsPanel = async (page: number, limit: number, filters: 
 
     let query = supabase
         .from("Submissions")
-        .select('id, status, submitted_at, repo_url, team:Teams!inner(id, name, verification_status), _evaluations:Evaluations(count)', { count: 'exact' });
+        // include title so admin panel can display project title
+        .select('id, title, status, submitted_at, repo_url, team:Teams!inner(id, name, verification_status), _evaluations:Evaluations(count)', { count: 'exact' });
 
     // 1. Apply Filters
     
@@ -806,6 +917,7 @@ export const getSubmissionsPanel = async (page: number, limit: number, filters: 
 
         return {
             id: sub.id,
+            title: sub.title,
             teamId: team?.id,
             teamName: team?.name,
             submissionStatus: sub.status,
@@ -826,7 +938,7 @@ export const getSubmissionDetailAdmin = async (submissionId: string, hackathonId
     // 1. Fetch main submission data (expect single result)
     const { data: submission, error } = await supabase
         .from("Submissions")
-        .select('id, status, submitted_at, repo_url, description, zip_storage_path, team:Teams!inner(id, name, verification_status, project_category, hackathon_id), reviews:Evaluations(id, status, comments, score_innovation, score_feasibility, score_execution, score_presentation, judge:Users!judge_id(profile:Profiles(first_name, last_name)))')
+        .select('id, title, status, submitted_at, repo_url, description, zip_storage_path, team:Teams!inner(id, name, verification_status, project_category, hackathon_id), reviews:Evaluations(id, status, comments, score_innovation, score_feasibility, score_execution, score_presentation, judge:Users!judge_id(profile:Profiles(first_name, last_name)))')
         .eq("id", submissionId)
         .maybeSingle();
 
@@ -900,7 +1012,7 @@ export const changeSubmissionStatus = async (submissionId: string, newStatus: st
             admin_status_note: adminNote
         })
         .eq("id", submissionId)
-        .select('id, status, title, team:Teams!inner(id, leader_id, name, members:TeamMembers(user_id))')
+        .select('id, status, title, hackathon_id, team:Teams!inner(id, leader_id, name, members:TeamMembers(user_id))')
         .maybeSingle();
 
     console.debug('[changeSubmissionStatus] supabase update result error:', updateError ? updateError.message : null);
@@ -923,19 +1035,40 @@ export const changeSubmissionStatus = async (submissionId: string, newStatus: st
     // We confirm the required data flow:
     const teamObj = Array.isArray(updatedSubmission.team) ? updatedSubmission.team[0] : updatedSubmission.team;
     const teamLeaderId = teamObj ? teamObj.leader_id : null;
+    // Prefer the submission's hackathon_id if present; otherwise fall back to the request header value
+    const submissionHackathonId = (updatedSubmission && (updatedSubmission.hackathon_id || (updatedSubmission as any).hackathonId)) || hackathonId || null;
     const teamMessage = 'Your submission status has been updated to: ' + newStatus + '.';
     const teamName = teamObj.name;
     const subject = 'Submission Status Update: ' + teamName + ' is ' + newStatus.toUpperCase();
     const notificationMessage = 'Your submission, "' + updatedSubmission.title + '", has been updated to: ' + newStatus.toUpperCase() + '.' + (adminNote ? ' Note: ' + adminNote : '');
     
-    // --- 2. [PRODUCTION FIX] Trigger Multi-Channel Notifications ---
-    // Placeholder implementation: enqueue/send a notification to the team leader
-    // and return the updated submission with a notification status.
+    // --- 2. Trigger Notifications (Announcement + UserNotification)
+    // Create an announcement targeted to the team leader and insert a UserNotifications
+    // record so the client surface shows the message immediately. This also provides
+    // a hook for real-time listeners (Supabase Realtime) or polling.
+    const submissionTitle = updatedSubmission.title || '';
+    let notificationStatus = 'queued';
+    try {
+        if (teamLeaderId) {
+            await sendSubmissionStatusNotification(teamLeaderId, teamName, submissionId, newStatus, adminNote, submissionHackathonId, submissionTitle);
+            notificationStatus = 'sent';
+        }
+    } catch (notifErr: any) {
+        console.error('[changeSubmissionStatus] sendSubmissionStatusNotification failed:', notifErr?.message || notifErr);
+        notificationStatus = 'failed';
+    }
 
-    // In real deployment this should integrate with your notification/email service.
-    const notificationStatus = 'queued';
-
-    // Example: push to Redis queue or call external service here (omitted)
+    // Also notify all team members (announcement + user notifications + emails)
+    try {
+        if (teamObj && teamObj.id) {
+            await sendSubmissionStatusToTeam(teamObj.id, teamName, submissionId, newStatus, adminNote, submissionHackathonId, submissionTitle);
+            // If leader notification failed but team notify succeeded, mark as sent
+            if (notificationStatus !== 'sent') notificationStatus = 'sent';
+        }
+    } catch (teamNotifErr: any) {
+        console.error('[changeSubmissionStatus] sendSubmissionStatusToTeam failed:', teamNotifErr?.message || teamNotifErr);
+        if (notificationStatus !== 'sent') notificationStatus = 'failed';
+    }
 
     return { ...updatedSubmission, notificationStatus };
 };
@@ -1000,27 +1133,45 @@ export const generateSubmissionDownloadUrl = async (submissionId: string, hackat
  * Requires an 'AggregatedScores' table to store results.
  */
 export const aggregateJudgeScores = async (hackathonId?: string): Promise<any> => {
-    // 1. Fetch all submitted evaluations and group by team
-    let evaluationsQuery = supabase
-        .from("Evaluations")
-        .select("team_id, \n            score_innovation, score_feasibility, score_execution, score_presentation")
-        .eq("status", "submitted"); // Only use final submitted scores
+    // 1. Determine which teams should be considered for aggregation.
+    //    We exclude teams whose submission has status = 'rejected'.
+    //    Build a list of allowed team IDs and then fetch evaluations for them.
+    let allowedTeamIds: string[] = [];
 
-    // If a hackathonId is provided, limit evaluations to teams in that hackathon
-    if (hackathonId) {
-        const { data: teams, error: tError } = await supabase
-            .from('Teams')
-            .select('id')
-            .eq('hackathon_id', hackathonId);
-        if (tError) throw new Error('Failed to fetch teams for aggregation.');
-        const teamIds = (teams || []).map((t: any) => t.id).filter(Boolean);
-        if (teamIds.length === 0) {
-            return { message: 'No teams found for the specified hackathon.' };
-        }
-        evaluationsQuery = evaluationsQuery.in('team_id', teamIds);
+    // Fetch submissions that are NOT rejected, optionally scoped to hackathon via team relation
+    let subsQuery: any = supabase
+        .from('Submissions')
+        .select('team_id, team:Teams(hackathon_id), status');
+
+    const { data: subsData, error: subsErr } = await subsQuery;
+    if (subsErr) {
+        console.error('[aggregateJudgeScores] failed to fetch submissions:', subsErr.message);
+        throw new Error('Failed to fetch submissions for aggregation.');
     }
 
-    const { data: evaluations, error } = await evaluationsQuery;
+    const subs = subsData || [];
+    const teamSet = new Set<string>();
+    subs.forEach((s: any) => {
+        const teamId = s.team_id;
+        const teamHackathon = s.team ? (Array.isArray(s.team) ? s.team[0]?.hackathon_id : s.team.hackathon_id) : null;
+        if (!teamId) return;
+        if (s.status && s.status.toLowerCase() === 'rejected') return; // exclude rejected
+        if (hackathonId && teamHackathon && teamHackathon !== hackathonId) return; // exclude other hackathons
+        teamSet.add(teamId);
+    });
+
+    allowedTeamIds = Array.from(teamSet);
+
+    if (allowedTeamIds.length === 0) {
+        return { message: 'No eligible teams with non-rejected submissions found for aggregation.' };
+    }
+
+    // Fetch evaluations only for allowed team ids
+    const { data: evaluations, error } = await supabase
+        .from('Evaluations')
+        .select('team_id, score_innovation, score_feasibility, score_execution, score_presentation')
+        .eq('status', 'submitted')
+        .in('team_id', allowedTeamIds);
 
     if (error) {
         console.error("Service Error [aggregateJudgeScores]:", error.message);
@@ -1168,11 +1319,15 @@ export const getInternalLeaderboard = async (
 
         const offset = (page - 1) * limit;
         
-        let query = supabase
-        .from("Leaderboard")
-        .select('rank, final_score, is_published, computed_at, team:Teams!inner(id, name, project_category)', { count: 'exact' }) // Ensure we count the total rows
-        // Always order by rank
-        .order("rank", { ascending: true });
+                let query = supabase
+                .from("Leaderboard")
+                // include team and its hackathon info so callers can attribute rows to hackathons
+                .select(
+                    'rank, final_score, is_published, computed_at, team:Teams!inner(id, name, project_category, hackathon_id, hackathon:Hackathons(id, name))',
+                    { count: 'exact' }
+                )
+                // Always order by rank
+                .order("rank", { ascending: true });
 
     // --- 1. Apply Filters ---
 
@@ -1209,6 +1364,9 @@ export const getInternalLeaderboard = async (
     // Format the output (guard for Supabase returning nested objects as arrays)
     const formattedLeaderboard = (leaderboard || []).map(item => {
         const team = Array.isArray(item.team) ? item.team[0] : (item.team || {} as any);
+        // Supabase may return nested relations as arrays; normalize hackathon shape
+        const rawHack = team?.hackathon;
+        const hack = Array.isArray(rawHack) ? rawHack[0] : rawHack;
 
         return {
             rank: item.rank,
@@ -1217,7 +1375,9 @@ export const getInternalLeaderboard = async (
             category: team?.project_category,
             score: item.final_score,
             isPublished: item.is_published,
-            computedAt: item.computed_at
+            computedAt: item.computed_at,
+            hackathonId: team?.hackathon_id || hack?.id,
+            hackathonName: hack?.name || undefined
         };
     });
 
@@ -1541,6 +1701,70 @@ const queueEmailBatch = async (emails: string[], subject: string, body: string):
     }
 };
 
+/**
+ * Email queue worker - processes emails from Redis queue and sends them
+ * This runs continuously to check for and process queued emails
+ */
+const processEmailQueue = async () => {
+    try {
+        // Pop a job from the queue
+        const jobKey = await redisClient.rpop("email_queue");
+        
+        if (!jobKey) {
+            return; // No jobs in queue
+        }
+
+        // Get the email tasks from Redis
+        const tasksJson = await redisClient.get(jobKey);
+        
+        if (!tasksJson) {
+            console.warn(`[EMAIL WORKER] Job ${jobKey} not found in Redis`);
+            return;
+        }
+
+        const emailTasks = JSON.parse(tasksJson);
+        console.log(`[EMAIL WORKER] Processing ${emailTasks.length} emails from job ${jobKey}`);
+
+        // Send each email
+        for (const task of emailTasks) {
+            try {
+                await sendEmail({
+                    to: task.to,
+                    subject: task.subject,
+                    html: task.html,
+                });
+                console.log(`[EMAIL WORKER] Sent email to ${task.to}`);
+            } catch (emailErr: any) {
+                console.error(`[EMAIL WORKER] Failed to send email to ${task.to}:`, emailErr?.message || emailErr);
+            }
+        }
+
+        // Delete the job from Redis after processing
+        await redisClient.del(jobKey);
+        console.log(`[EMAIL WORKER] Completed job ${jobKey}`);
+
+    } catch (err: any) {
+        console.error("[EMAIL WORKER] Error processing queue:", err?.message || err);
+    }
+};
+
+/**
+ * Starts the email queue worker that polls Redis and sends emails
+ * This should be called once when the application starts
+ */
+export const startEmailQueueWorker = () => {
+    console.log(`\n--- EMAIL QUEUE WORKER STARTED ---`);
+    console.log(`--- Polling every 10 seconds ---`);
+
+    // Poll the queue every 10 seconds
+    setInterval(async () => {
+        await processEmailQueue();
+    }, 10000);
+
+    // Also process immediately on start
+    processEmailQueue();
+};
+
 // --- HELPER: Real-world Recipient Resolution (Advanced Filtering Fix) ---
 /**
  * Resolves recipient emails based on complex filter criteria (Role AND City).
@@ -1782,24 +2006,31 @@ export const startAnnouncementScheduler = () => {
  */
 export const getAnalyticsOverview = async (hackathonId?: string): Promise<any> => {
     // 1. Fetch RAW status columns (lightweight)
-    // Conditionally apply hackathon scoping to each query
+    // Validate incoming hackathonId: sometimes frontend sends the literal string 'all'.
+    const isUuid = (s?: string) => typeof s === 'string' && /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(s || '');
+    const scopedHackathonId = isUuid(hackathonId) ? hackathonId : undefined;
+    if (hackathonId && !scopedHackathonId) {
+        console.warn(`[getAnalyticsOverview] Ignoring non-UUID hackathonId value: ${hackathonId}`);
+    }
+
+    // Conditionally apply hackathon scoping to each query only when a valid UUID is present
     const teamsQuery: any = supabase.from("Teams").select("verification_status");
-    if (hackathonId) teamsQuery.eq('hackathon_id', hackathonId);
+    if (scopedHackathonId) teamsQuery.eq('hackathon_id', scopedHackathonId);
     const { data: teams, error: teamError } = await teamsQuery;
 
     const submissionsQuery: any = supabase.from("Submissions").select("status");
-    if (hackathonId) submissionsQuery.eq('hackathon_id', hackathonId);
+    if (scopedHackathonId) submissionsQuery.eq('hackathon_id', scopedHackathonId);
     const { data: submissions, error: submissionError } = await submissionsQuery;
 
     // Evaluations may need to be filtered by submission -> team hackathon
     let evaluations: any[] = [];
     let evaluationError: any = null;
-    if (hackathonId) {
+    if (scopedHackathonId) {
         // Fetch submission IDs for the hackathon and then evaluations for those submissions
         const { data: subs, error: subsErr } = await supabase
             .from('Submissions')
             .select('id')
-            .eq('hackathon_id', hackathonId);
+            .eq('hackathon_id', scopedHackathonId);
         if (subsErr) {
             evaluationError = subsErr;
         } else {
@@ -1824,7 +2055,12 @@ export const getAnalyticsOverview = async (hackathonId?: string): Promise<any> =
     }
 
     if (teamError || submissionError || evaluationError) {
-        throw new Error("Failed to fetch analytics source data.");
+        console.error("Service Error [getAnalyticsOverview]: analytics source query errors", {
+            teamError: teamError ? (teamError.message || teamError) : null,
+            submissionError: submissionError ? (submissionError.message || submissionError) : null,
+            evaluationError: evaluationError ? (evaluationError.message || evaluationError) : null,
+        });
+        throw new Error(`Failed to fetch analytics source data. teamError=${teamError?.message||teamError}, submissionError=${submissionError?.message||submissionError}, evaluationError=${evaluationError?.message||evaluationError}`);
     }
 
     // 2. Perform Aggregation in Memory (Reliable & Testable)

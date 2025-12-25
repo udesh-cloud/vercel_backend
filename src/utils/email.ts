@@ -42,3 +42,41 @@ export const sendEmail = async ({
     throw error;
   }
 };
+
+// Simple reusable HTML template renderer for transactional emails.
+export const renderTemplate = (opts: { title?: string; preheader?: string; bodyHtml: string; buttonText?: string; buttonUrl?: string; footerHtml?: string }) => {
+  const { title = 'HackOnX', preheader = '', bodyHtml, buttonText, buttonUrl, footerHtml = '' } = opts;
+  const buttonHtml = buttonText && buttonUrl ? `
+    <div style="text-align:center;margin:24px 0;">
+      <a href="${buttonUrl}" style="background-color:#2563eb;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;display:inline-block;font-weight:600;">${buttonText}</a>
+    </div>
+  ` : '';
+
+  return `
+  <!doctype html>
+  <html>
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width,initial-scale=1" />
+      <title>${title}</title>
+    </head>
+    <body style="font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; background:#f6f9fc; margin:0; padding:24px;">
+      <div style="max-width:680px;margin:0 auto;background:#ffffff;padding:28px;border-radius:12px;box-shadow:0 6px 18px rgba(15,23,42,0.06);">
+        <h2 style="margin:0 0 8px;color:#0f172a;font-size:20px">${title}</h2>
+        ${preheader ? `<p style="margin:0 0 12px;color:#475569">${preheader}</p>` : ''}
+        <div style="color:#0f172a;line-height:1.6">${bodyHtml}</div>
+        ${buttonHtml}
+        ${footerHtml ? `<div style="margin-top:20px;color:#64748b;font-size:13px">${footerHtml}</div>` : ''}
+      </div>
+      <div style="max-width:680px;margin:12px auto;color:#94a3b8;font-size:12px;text-align:center">If you did not request this, you can ignore this email.</div>
+    </body>
+  </html>
+  `;
+};
+
+// Helper to send templated transactional emails
+export const sendTemplateEmail = async (params: { to: string; subject: string; title?: string; preheader?: string; bodyHtml: string; buttonText?: string; buttonUrl?: string; footerHtml?: string; textFallback?: string }) => {
+  const html = renderTemplate({ title: params.title, preheader: params.preheader, bodyHtml: params.bodyHtml, buttonText: params.buttonText, buttonUrl: params.buttonUrl, footerHtml: params.footerHtml });
+  const text = params.textFallback || 'Please use the button in this email to complete the action.';
+  return sendEmail({ to: params.to, subject: params.subject, html, text });
+};

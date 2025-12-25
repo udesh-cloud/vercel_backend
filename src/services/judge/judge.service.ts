@@ -93,7 +93,9 @@ export const getAssignedTeams = async (
                 return `${total}/${max}`;
             })(),
             
-            isReadyForEvaluation: submission?.status === 'submitted'
+            // Consider a submission ready for evaluation if it's been finalized/submitted
+            // or accepted/published by admins. Judges should evaluate when status is one of these.
+            isReadyForEvaluation: ['submitted', 'accepted', 'published', 'public'].includes(String(submission?.status || '').toLowerCase())
         };
     });
 
@@ -152,13 +154,62 @@ export const getJudgeDashboardSummary = async (judgeId: string, hackathonId?: st
 
     // Final Calculation: Pending is Total - Completed
     const actualPendingCount = totalAssigned - completedCount;
+    
+    // Fetch score distribution for bias check
+    const scoreDistribution = await getJudgeScoreDistribution(judgeId, hackathonId);
 
     return {
         totalAssigned,
         readyForEvaluationCount,
         completedCount,
-        pendingCount: actualPendingCount, announcementsSummary,
+        pendingCount: actualPendingCount, 
+        announcementsSummary,
+        scoreDistribution,
     };
+};
+
+/**
+ * Get score distribution for judge's completed evaluations (for bias checking)
+ */
+export const getJudgeScoreDistribution = async (judgeId: string, hackathonId?: string): Promise<any[]> => {
+    let query: any = supabase
+        .from('Evaluations')
+        .select('score_innovation, score_feasibility, score_execution, score_presentation')
+        .eq('judge_id', judgeId)
+        .eq('status', 'submitted');
+    
+    if (hackathonId) query = query.eq('hackathon_id', hackathonId);
+    
+    const { data, error } = await query;
+    
+    if (error) {
+        console.error('Error fetching score distribution:', error.message);
+        return [];
+    }
+    
+    // Calculate total score for each evaluation and group into ranges
+    const distribution = [
+        { range: '0-10', count: 0 },
+        { range: '11-20', count: 0 },
+        { range: '21-30', count: 0 },
+        { range: '31-35', count: 0 },
+        { range: '36-40', count: 0 },
+    ];
+    
+    (data || []).forEach((evaluation: any) => {
+        const total = (evaluation.score_innovation || 0) + 
+                     (evaluation.score_feasibility || 0) + 
+                     (evaluation.score_execution || 0) + 
+                     (evaluation.score_presentation || 0);
+        
+        if (total <= 10) distribution[0].count++;
+        else if (total <= 20) distribution[1].count++;
+        else if (total <= 30) distribution[2].count++;
+        else if (total <= 35) distribution[3].count++;
+        else distribution[4].count++;
+    });
+    
+    return distribution;
 };
 
 /**
@@ -187,6 +238,8 @@ export const getSubmissionForEvaluation = async (judgeId: string, teamId: string
     }
 
     // 2. Fetch the Submitted Submission Data
+    // Allow judges to fetch submissions that are finalized for judging.
+    // This includes 'submitted' (participant finalized) as well as 'accepted' or 'published' set by admins.
     let submissionQuery: any = supabase
         .from("Submissions")
         .select(`
@@ -200,8 +253,7 @@ export const getSubmissionForEvaluation = async (judgeId: string, teamId: string
             team_id,
             team:Teams (id, name, project_category)
         `)
-        .eq("team_id", teamId)
-        .eq("status", "submitted"); // Only fetch finalized submissions
+        .eq("team_id", teamId); // fetch latest submission for the team; status check is performed in JS (case-insensitive)
     if (hackathonId) submissionQuery = submissionQuery.eq('hackathon_id', hackathonId);
     const { data: submissionData, error: submissionError } = await submissionQuery
         .order('submitted_at', { ascending: false })
@@ -211,6 +263,14 @@ export const getSubmissionForEvaluation = async (judgeId: string, teamId: string
     if (submissionError || !submissionData) {
         // This is okay if the team hasn't submitted yet.
         console.warn(`Submission not found for Team ${teamId} or not submitted.`);
+        return null;
+    }
+
+    // Accept a submission if its status (case-insensitive) is one of the allowed values
+    const allowedStatuses = ['submitted', 'accepted', 'published', 'public'];
+    const submissionStatus = String(submissionData.status || '').toLowerCase();
+    if (!allowedStatuses.includes(submissionStatus)) {
+        console.warn(`Submission for Team ${teamId} has status '${submissionData.status}', which is not ready for evaluation.`);
         return null;
     }
 
@@ -365,11 +425,56 @@ export const submitFinalEvaluation = async (
     if (hackathonId) submitQuery = submitQuery.eq('hackathon_id', hackathonId);
     const { data: evaluation, error } = await submitQuery
         .select()
-        .single();
+        .maybeSingle();
 
     if (error) {
         console.error("Service Error [submitFinalEvaluation]:", error.message);
         throw new Error("Failed to submit final evaluation.");
+    }
+
+    // Supabase returns null when no rows matched the UPDATE; guard against that
+    if (!evaluation) {
+        console.warn('Service Warning [submitFinalEvaluation]: No evaluation row was updated. Attempting to insert a new evaluation record...');
+
+        // Try to create a new evaluation record (handle case where judge didn't save a draft)
+        try {
+            const assignmentId = await getAssignmentId(judgeId, teamId, hackathonId);
+            const insertData: any = {
+                judge_id: judgeId,
+                team_id: teamId,
+                submission_id: submissionId || null,
+                assignment_id: assignmentId || null,
+                hackathon_id: hackathonId || null,
+                score_innovation: payload.score_innovation,
+                score_feasibility: payload.score_feasibility,
+                score_execution: payload.score_execution,
+                score_presentation: payload.score_presentation,
+                comments: payload.comments,
+                status: 'submitted',
+                submitted_at: new Date().toISOString(),
+            };
+
+            const { data: insertedEval, error: insertErr } = await supabase
+                .from('Evaluations')
+                .insert(insertData)
+                .select()
+                .maybeSingle();
+
+            if (insertErr) {
+                console.error('Service Error [submitFinalEvaluation - insert fallback]:', insertErr.message);
+                throw new Error('Failed to submit final evaluation (insert fallback).');
+            }
+
+            if (!insertedEval) {
+                console.error('Service Error [submitFinalEvaluation - insert fallback]: no row returned after insert.');
+                throw new Error('Failed to submit final evaluation: insert did not return a record.');
+            }
+
+            return insertedEval;
+        } catch (insErr: any) {
+            console.error('Service Error [submitFinalEvaluation - fallback]:', insErr?.message ?? insErr);
+            throw new Error('Failed to submit final evaluation: ' + (insErr?.message || String(insErr)));
+        }
     }
 
     return evaluation;
@@ -469,6 +574,52 @@ export const getMyReviews = async (judgeId: string, hackathonId?: string): Promi
 };
 
 /**
+ * Get reports/flags that this judge has submitted
+ */
+export const getJudgeReports = async (judgeId: string, hackathonId?: string): Promise<any[]> => {
+    let query: any = supabase
+        .from('Reports')
+        .select(`
+            id,
+            subject,
+            message,
+            status,
+            created_at,
+            submission:Submissions (
+                id,
+                title,
+                team:Teams (
+                    id,
+                    name
+                )
+            )
+        `)
+        .eq('reporter_id', judgeId)
+        .order('created_at', { ascending: false });
+    
+    if (hackathonId) query = query.eq('hackathon_id', hackathonId);
+    
+    const { data, error } = await query;
+    
+    if (error) {
+        console.error('Service Error [getJudgeReports]:', error.message);
+        throw new Error('Failed to retrieve judge reports.');
+    }
+    
+    return (data || []).map((report: any) => ({
+        id: report.id,
+        subject: report.subject,
+        message: report.message,
+        status: report.status,
+        createdAt: report.created_at,
+        submissionId: report.submission?.id,
+        submissionTitle: report.submission?.title,
+        teamId: report.submission?.team?.id,
+        teamName: report.submission?.team?.name
+    }));
+};
+
+/**
  * Returns a list of hackathons (events) where the given judge has at least one assignment.
  * Includes stats: assigned teams count, completed evaluations count.
  */
@@ -525,4 +676,121 @@ export const getJudgeEvents = async (judgeId: string): Promise<any[]> => {
     });
 
     return hackathonsWithStats;
+};
+
+/**
+ * Invitation flow for judges
+ */
+export const getInvitations = async (judgeId: string): Promise<any[]> => {
+    // Invitations table (JudgeInvitations) expected columns: id, judge_id, team_id, hackathon_id, status, created_at
+    const { data, error } = await supabase
+        .from('JudgeInvitations')
+        .select(`id, team_id, hackathon_id, status, created_at, team:Teams (id, name, hackathon_id), hackathon:Hackathons (id, name)`)
+        .eq('judge_id', judgeId)
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false });
+
+    if (error) {
+        console.error('Service Error [getInvitations]:', error.message);
+        throw new Error('Failed to retrieve invitations');
+    }
+
+    return (data || []).map((inv: any) => {
+        const team = Array.isArray(inv.team) ? inv.team[0] : inv.team || null;
+        const hackathon = Array.isArray(inv.hackathon) ? inv.hackathon[0] : inv.hackathon || null;
+        return {
+            id: inv.id,
+            team_id: inv.team_id || (team && team.id) || null,
+            team_name: team ? team.name : null,
+            hackathon_id: inv.hackathon_id || (hackathon && hackathon.id) || null,
+            hackathon_name: hackathon ? hackathon.name : null,
+            status: inv.status,
+            created_at: inv.created_at
+        };
+    });
+};
+
+export const acceptInvitation = async (invitationId: string, judgeId: string): Promise<any> => {
+    // 1. Fetch invitation and verify ownership & pending status
+    const { data: inviteRow, error: fetchErr } = await supabase
+        .from('JudgeInvitations')
+        .select('*')
+        .eq('id', invitationId)
+        .maybeSingle();
+
+    if (fetchErr || !inviteRow) {
+        console.error('Service Error [acceptInvitation - fetch]:', fetchErr?.message);
+        throw new Error('Invitation not found');
+    }
+
+    if (String(inviteRow.judge_id) !== String(judgeId)) {
+        throw new Error('Forbidden. Invitation does not belong to this judge.');
+    }
+
+    if (inviteRow.status !== 'pending') {
+        throw new Error('Invitation is no longer pending.');
+    }
+
+    // 2. Insert into JudgeAssignments (create the actual assignment)
+    const insertRow = {
+        judge_id: judgeId,
+        team_id: inviteRow.team_id,
+        hackathon_id: inviteRow.hackathon_id || null
+    };
+
+    const { data: created, error: assignErr } = await supabase.from('JudgeAssignments').insert([insertRow]).select().single();
+    if (assignErr) {
+        console.error('Service Error [acceptInvitation - assign]:', assignErr.message);
+        throw new Error('Failed to create assignment');
+    }
+
+    // 3. Update invitation status to accepted
+    const { data: updated, error: updateErr } = await supabase
+        .from('JudgeInvitations')
+        .update({ status: 'accepted', responded_at: new Date().toISOString() })
+        .eq('id', invitationId)
+        .select()
+        .single();
+
+    if (updateErr) {
+        console.error('Service Error [acceptInvitation - update invite]:', updateErr.message);
+        // Not fatal: return created assignment info
+    }
+
+    return { assignment: created, invitation: updated || inviteRow };
+};
+
+export const rejectInvitation = async (invitationId: string, judgeId: string): Promise<any> => {
+    const { data: inviteRow, error: fetchErr } = await supabase
+        .from('JudgeInvitations')
+        .select('*')
+        .eq('id', invitationId)
+        .maybeSingle();
+
+    if (fetchErr || !inviteRow) {
+        console.error('Service Error [rejectInvitation - fetch]:', fetchErr?.message);
+        throw new Error('Invitation not found');
+    }
+
+    if (String(inviteRow.judge_id) !== String(judgeId)) {
+        throw new Error('Forbidden. Invitation does not belong to this judge.');
+    }
+
+    if (inviteRow.status !== 'pending') {
+        throw new Error('Invitation is no longer pending.');
+    }
+
+    const { data: updated, error: updateErr } = await supabase
+        .from('JudgeInvitations')
+        .update({ status: 'rejected', responded_at: new Date().toISOString() })
+        .eq('id', invitationId)
+        .select()
+        .single();
+
+    if (updateErr) {
+        console.error('Service Error [rejectInvitation - update]:', updateErr.message);
+        throw new Error('Failed to update invitation');
+    }
+
+    return updated;
 };

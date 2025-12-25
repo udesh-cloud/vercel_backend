@@ -14,25 +14,45 @@ export const getNotificationsController = async (req: AuthenticatedRequest, res:
 
         // 1. Get filtered announcements (Service handles Role + City/Team filtering)
         const hackathonId = (req as any).hackathonId;
-        console.log('[Notifications] Fetching for userId:', userId, 'role:', userRole, 'hackathonId:', hackathonId);
-        
         const rawNotifications = await getRelevantNotifications(userId, userRole, hackathonId);
-        console.log('[Notifications] Raw notifications count:', rawNotifications.length);
 
         // 2. Fetch the read status for this user (Manual Join)
         // We do this in the controller because we need to join user-specific state 
         // with the public content fetched above.
             // Fetch read statuses for the announcements we fetched above
             const announcementIds = rawNotifications.map((n: any) => n.id).filter(Boolean);
-            let readStatuses: any[] = [];
-            if (announcementIds.length > 0) {
-                const { data } = await supabase
-                    .from("UserNotifications")
-                    .select("notification_id, is_read")
-                    .eq("user_id", userId)
-                    .in("notification_id", announcementIds);
-                readStatuses = data || [];
-            }
+                // Also attempt to map Announcements -> Notifications by title+created_at so
+                // UserNotifications entries that reference Notifications.id are found.
+                const notificationIdsFromNotificationsTable: any[] = [];
+                try {
+                    const titles = rawNotifications.map((n: any) => n.title).filter(Boolean);
+                    if (titles.length > 0) {
+                        const { data: notifRows } = await supabase
+                            .from('Notifications')
+                            .select('id, title, created_at')
+                            .in('title', titles as any[]);
+
+                        (notifRows || []).forEach((r: any) => {
+                            // match by title + created_at to reduce collisions
+                            const match = rawNotifications.find((a: any) => a.title === r.title && new Date(a.created_at).toISOString() === new Date(r.created_at).toISOString());
+                            if (match && r.id) notificationIdsFromNotificationsTable.push(r.id);
+                        });
+                    }
+                } catch (e) {
+                    console.warn('[Notifications] failed to map Announcements -> Notifications:', e);
+                }
+
+                const combinedNotificationIds = Array.from(new Set([...announcementIds, ...notificationIdsFromNotificationsTable]));
+
+                let readStatuses: any[] = [];
+                if (combinedNotificationIds.length > 0) {
+                    const { data } = await supabase
+                        .from("UserNotifications")
+                        .select("notification_id, is_read")
+                        .eq("user_id", userId)
+                        .in("notification_id", combinedNotificationIds as any[]);
+                    readStatuses = data || [];
+                }
 
         const readStatusMap = new Map(readStatuses?.map((r: any) => [r.notification_id, r.is_read]));
 
@@ -42,7 +62,12 @@ export const getNotificationsController = async (req: AuthenticatedRequest, res:
             is_read: readStatusMap.get(notification.id) || false,
         }));
 
-        console.log('[Notifications] Final notifications count:', notifications.length);
+        
+
+        // Disable caching for notifications responses to ensure clients see fresh inserts
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.set('Pragma', 'no-cache');
+        res.set('Expires', '0');
 
         return res.status(200).json({
             message: "Notifications retrieved.",

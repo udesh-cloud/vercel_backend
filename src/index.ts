@@ -94,6 +94,10 @@ app.listen(PORT, () => {
             if (mod && typeof mod.startAnnouncementScheduler === 'function') {
                 await mod.startAnnouncementScheduler();
             }
+            // Start the email queue worker to process queued emails
+            if (mod && typeof mod.startEmailQueueWorker === 'function') {
+                await mod.startEmailQueueWorker();
+            }
         } catch (e: any) {
             console.error('Failed to start announcement scheduler:', e?.message ?? String(e));
         }

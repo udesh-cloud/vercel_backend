@@ -62,7 +62,9 @@ router.delete("/judge/:judgeId", deleteJudgeController);
 router.get("/teams", optionalHackathonId, getTeamsListController); 
 
 // 6. GET /api/admin/team/:teamId (Get Team Profile) [cite: 24]
-router.get("/team/:teamId", requireHackathonId, getTeamProfileAdminController);
+// Allow viewing a single team when admin has selected "All" hackathons by making
+// the hackathon ID optional for this read route.
+router.get("/team/:teamId", optionalHackathonId, getTeamProfileAdminController);
 
 // 7. PATCH /api/admin/team/:teamId (Admin Update Team Details)
 router.patch("/team/:teamId", requireHackathonId, updateTeamAdminController); 
@@ -88,13 +90,20 @@ router.post("/assignments/auto-balance", requireHackathonId, autoBalanceAssignme
 router.get("/submissions", requireHackathonId, getSubmissionsPanelController); 
 
 // 14. GET /api/admin/submission/:submissionId (Get Submission Detail)
-router.get("/submission/:submissionId", requireHackathonId, getSubmissionDetailAdminController);
+// Allow viewing a single submission when admin has selected "All" hackathons
+// by making the hackathon ID optional for this read route.
+router.get("/submission/:submissionId", optionalHackathonId, getSubmissionDetailAdminController);
 
 // 15. PATCH /api/admin/submission/:submissionId/status (Change Status)
-router.patch("/submission/:submissionId/status", requireHackathonId, changeSubmissionStatusController); 
+// Allow changing status when admin has selected "All" hackathons by making
+// the hackathon ID optional for this write route. Backend logic will still
+// validate hackathon membership when a header/query/body value is provided.
+router.patch("/submission/:submissionId/status", optionalHackathonId, changeSubmissionStatusController); 
 
 // 16. GET /api/admin/submission/:submissionId/download (Generate Download Link)
-router.get("/submission/:submissionId/download", requireHackathonId, downloadSubmissionController);
+// Allow downloading a submission when admin has selected "All" hackathons
+// by making the hackathon ID optional for this read route.
+router.get("/submission/:submissionId/download", optionalHackathonId, downloadSubmissionController);
 
 // 17. POST /api/admin/scores/aggregate (Aggregate Scores)
 router.post("/scores/aggregate", requireHackathonId, aggregateScoresController); 
@@ -121,7 +130,8 @@ router.post("/announcements/send", requireHackathonId, sendAnnouncementNowContro
 router.post("/announcements/schedule", requireHackathonId, scheduleAnnouncementController);
 
 // 24. GET /api/admin/announcements (List Announcements)
-router.get("/announcements", requireHackathonId, getAnnouncementsListController);
+// Allow listing announcements across all admin hackathons when no hackathon selected
+router.get("/announcements", optionalHackathonId, getAnnouncementsListController);
 
 // --- ANALYTICS & REPORTING ROUTES ---
 
@@ -138,8 +148,30 @@ router.get("/overview/breakdown",  requireHackathonId, getStateCollegeBreakdownC
 router.patch("/settings", requireHackathonId, updatePlatformSettingsController);
 
 // 30. GET /api/admin/settings/audit-logs (View History)
-router.get("/settings/audit-logs", requireHackathonId, getAuditLogsController);
+// Allow audit logs listing across all hackathons when no hackathon selected
+router.get("/settings/audit-logs", optionalHackathonId, getAuditLogsController);
 
 // 31. GET /api/admin/teams/export (Export Teams Data as CSV)
 router.get("/teams/export", requireHackathonId, exportTeamsCSVController);
+
+// --- REPORTS/FLAGS ROUTES ---
+
+// 32. GET /api/admin/reports (List Reports/Flags)
+router.get("/reports", optionalHackathonId, async (req, res) => {
+    const { getReportsController } = await import('../../controllers/admin/admin.controller');
+    return getReportsController(req, res);
+});
+
+// 33. GET /api/admin/reports/count (Get Reports Count)
+router.get("/reports/count", optionalHackathonId, async (req, res) => {
+    const { getReportsCountController } = await import('../../controllers/admin/admin.controller');
+    return getReportsCountController(req, res);
+});
+
+// 34. PATCH /api/admin/reports/:reportId (Update Report Status)
+router.patch("/reports/:reportId", async (req, res) => {
+    const { updateReportStatusController } = await import('../../controllers/admin/admin.controller');
+    return updateReportStatusController(req, res);
+});
+
 export default router;

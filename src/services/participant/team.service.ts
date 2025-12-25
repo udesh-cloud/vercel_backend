@@ -1,7 +1,7 @@
 import { supabase } from "../../lib/supabaseClient";
 import { MAX_TEAM_SIZE, Role } from "../../constants";
 import crypto from "crypto";
-import { sendEmail } from "../../utils/email"; 
+import { sendEmail, sendTemplateEmail } from "../../utils/email"; 
 
 interface TeamMemberProfile {
     id: string;
@@ -18,29 +18,58 @@ interface TeamMemberProfile {
 // 1. GET TEAM MEMBERS
 //Retrieves all members of a specific team with their full profile details.
 export const getTeamMembers = async (teamId: string): Promise<TeamMemberProfile[]> => {
-    // Perform a complex JOIN query: TeamMembers -> Users -> Profiles
-    const { data: teamMembersData, error } = await supabase
-        .from("TeamMembers")
-        .select(
-            `user:Users (id, email, role, is_verified, Profiles (first_name, last_name, avatar_url))`
-        )
-        .eq("team_id", teamId);
+    // 1) Get team member user_ids
+    const { data: membershipRows, error: membersErr } = await supabase
+        .from('TeamMembers')
+        .select('user_id')
+        .eq('team_id', teamId);
 
-    if (error) {
-        console.error("Service Error [getTeamMembers]:", error.message);
-        throw new Error("Failed to fetch team members.");
+    if (membersErr) {
+        console.error('Service Error [getTeamMembers]:', membersErr.message);
+        throw new Error('Failed to fetch team members.');
     }
 
-    // A. Explicitly type the expected nested user structure for safety
-    type NestedUser = { user: TeamMemberProfile | null };
+    const userIds = (membershipRows || []).map((r: any) => r.user_id).filter(Boolean);
 
-    // B. Filter, map, and flatten the result
-    // We cast the data to the expected shape before mapping to make TypeScript happy.
-    const nestedData = teamMembersData as unknown as NestedUser[];
+    if (userIds.length === 0) return [];
 
-    return nestedData
-        .map(member => member.user)
-        .filter((user): user is TeamMemberProfile => user !== null); // Use a type guard to filter out nulls safely
+    // 2) Fetch users (without embedded Profiles to avoid ambiguous relationships)
+    const { data: usersData, error: usersErr } = await supabase
+        .from('Users')
+        .select('id, email, role, is_verified')
+        .in('id', userIds as string[]);
+
+    if (usersErr) {
+        console.error('Service Error [getTeamMembers - users]:', usersErr.message);
+        throw new Error('Failed to fetch user records for team members.');
+    }
+
+    // 3) Fetch profiles separately and map by user_id
+    const { data: profilesData, error: profilesErr } = await supabase
+        .from('Profiles')
+        .select('user_id, first_name, last_name, avatar_url')
+        .in('user_id', userIds as string[]);
+
+    if (profilesErr) {
+        console.error('Service Error [getTeamMembers - profiles]:', profilesErr.message);
+        throw new Error('Failed to fetch profile records for team members.');
+    }
+
+    const profilesByUser: Record<string, any> = {};
+    (profilesData || []).forEach((p: any) => {
+        profilesByUser[String(p.user_id)] = p;
+    });
+
+    // 4) Merge users and profiles into the expected TeamMemberProfile shape
+    const result: TeamMemberProfile[] = (usersData || []).map((u: any) => ({
+        id: u.id,
+        email: u.email,
+        role: u.role,
+        is_verified: u.is_verified,
+        Profiles: profilesByUser[String(u.id)] || null,
+    }));
+
+    return result;
 };
 
 
@@ -103,26 +132,34 @@ export const inviteTeamMember = async (teamId: string, teamName: string, email: 
     // B. Send Invite Email
     const inviteLink = `${process.env.FRONTEND_URL}/join-team?token=${inviteToken}`;
 
-    await sendEmail({
-      to: email,
-      subject: `Invitation to join ${teamName} on HackOnX`,
-      html: `<p>You have been invited to join the team <strong>${teamName}</strong>.</p>
-             <p>Click the link below to accept:</p>
-             <a href="${inviteLink}">${inviteLink}</a>
-             <p>This link expires in 48 hours.</p>`,
-    });
+        // Use the templated email with a centered button and a "click here" footer link
+        await sendTemplateEmail({
+            to: email,
+            subject: `Invitation to join ${teamName} on HackOnX`,
+            title: `Invitation to join ${teamName}`,
+            preheader: `You have been invited to join the team ${teamName}`,
+            bodyHtml: `<p>You have been invited to join the team <strong>${teamName}</strong>.</p>
+                                 <p>Click the button below to accept the invitation and join the team.</p>
+                                 <p style="margin-top:8px;color:#64748b;font-size:13px">This link expires in 48 hours.</p>`,
+            buttonText: 'Accept Invitation',
+            buttonUrl: inviteLink,
+            footerHtml: `If the button doesn't work, <a href="${inviteLink}">click here</a> to accept the invite.`,
+            textFallback: `Open ${inviteLink} to accept the invitation (expires in 48 hours).`,
+        });
 };
 
 // 4. UPDATE TEAM DETAILS (PATCH)
 interface TeamUpdateData {
     name?: string;
     project_category?: string;
+    description?: string | null;
 }
 
 export const updateTeamDetails = async (teamId: string, updates: TeamUpdateData): Promise<any> => {
     // Only update allowed fields
-    const validUpdates = {
+    const validUpdates: any = {
         name: updates.name,
+        description: updates.description,
         // project_category: updates.project_category, // Uncomment when column is added
     };
     

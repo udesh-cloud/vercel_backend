@@ -62,7 +62,7 @@ export const getActiveHackathonsController = async (req: Request, res: Response)
 // 2. Get All Hackathons with optional status filtering
 export const getAllHackathonsController = async (req: Request, res: Response) => {
   try {
-    const statusFilter = req.query.status as string;
+    const statusFilter = (req.query.status as string) || 'All';
 
     // The DB schema stores flexible event details inside `event_info_json`.
     // Select only stable top-level columns and the JSON blob, then
@@ -77,7 +77,11 @@ export const getAllHackathonsController = async (req: Request, res: Response) =>
         submission_deadline,
         max_team_size,
         event_info_json,
+          description,
         banner,
+        cities,
+        modes,
+        themes,
         created_at,
         updated_at
       `)
@@ -112,12 +116,13 @@ export const getAllHackathonsController = async (req: Request, res: Response) =>
         organizer_logo: info.organizer_logo || info.organizer_logo_url || null,
         organizer_handle: info.organizer_handle || info.organizer_twitter || null,
         organizer_profile_slug: info.organizer_profile_slug || info.organizer_slug || null,
-        location: info.location || info.city || null,
+        location: info.location || info.city || (Array.isArray(h.cities) && h.cities.length > 0 ? h.cities[0] : null),
         venue: info.venue || null,
         timezone: info.timezone || null,
-        mode: info.mode || null,
-        description: info.description || null,
-        theme: info.theme || info.themes || [],
+        mode: info.mode || (Array.isArray(h.modes) && h.modes.length > 0 ? h.modes[0] : (h.mode || null)),
+        // Prefer top-level description column when present (some admin edits write here)
+        description: h.description || info.description || null,
+        theme: info.theme || info.themes || h.themes || [],
         prizes: info.prizes || null,
         requirements: info.requirements || null,
         // UI / presentation helpers (fallback to top-level banner column)
@@ -133,37 +138,79 @@ export const getAllHackathonsController = async (req: Request, res: Response) =>
         social_links: info.social_links || info.social || null,
         schedule: info.schedule || null,
         rules: info.rules || info.rules_text || null,
+        // expose arrays as-is for frontend selects
+        cities: h.cities || (info.cities || []),
+        modes: h.modes || (info.modes || []),
+        themes: h.themes || (info.themes || info.theme || []),
         raw_event_info: info
       };
     });
 
     // Apply status filter in application code (safer given flexible schema)
     const now = new Date();
-    const filtered = (statusFilter && statusFilter !== 'All')
+    const cityFilter = (req.query.city as string) || null;
+    const modeFilter = (req.query.mode as string) || null;
+    const themeFilter = (req.query.theme as string) || null;
+
+    const sf = String(statusFilter).toLowerCase();
+
+    const filtered = (sf && sf !== 'all')
       ? normalized.filter((h: any) => {
           const s = h.start_date ? new Date(h.start_date) : null;
           const e = h.end_date ? new Date(h.end_date) : null;
           const r = h.registration_deadline ? new Date(h.registration_deadline) : null;
+          const dbStatus = h.status ? String(h.status).toLowerCase() : '';
 
-          if (statusFilter === 'Live') {
-            return s && e && s <= now && e >= now;
+          if (sf === 'live') {
+            // Consider an event live if event dates span now OR DB status is explicitly 'live'
+            const byDates = s && e && s <= now && e >= now;
+            const byDb = dbStatus === 'live';
+            return byDates || byDb;
           }
-          if (statusFilter === 'Upcoming') {
-            return s && s > now;
+          if (sf === 'upcoming') {
+            // Upcoming if start_date exists and is in the future OR DB status says 'upcoming'
+            const byDates = s && s > now;
+            const byDb = dbStatus === 'upcoming';
+            return byDates || byDb;
           }
-          if (statusFilter === 'Registration Open') {
-            return r && r >= now && s && s > now;
+          if (sf === 'registration open' || sf === 'registration_open' || sf === 'registration-open') {
+            const byDates = r && r >= now && s && s > now;
+            const byDb = dbStatus === 'registration open' || dbStatus === 'registration_open' || dbStatus === 'registration-open';
+            return byDates || byDb;
           }
-          if (statusFilter === 'Past') {
-            return e && e < now;
+          if (sf === 'past') {
+            const byDates = e && e < now;
+            const byDb = dbStatus === 'past' || dbStatus === 'ended' || dbStatus === 'completed';
+            return byDates || byDb;
           }
           return true;
         })
       : normalized;
 
+    // Further apply simple filters: city, mode, theme
+    const furtherFiltered = filtered.filter((h: any) => {
+      if (cityFilter && h.location) {
+        const parts = String(cityFilter).split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean);
+        const match = parts.length === 0 ? true : parts.some((p: string) => String(h.location).toLowerCase().includes(p));
+        if (!match) return false;
+      }
+      if (modeFilter && h.mode) {
+        const parts = String(modeFilter).split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean);
+        const match = parts.length === 0 ? true : parts.some((p: string) => String(h.mode).toLowerCase().includes(p));
+        if (!match) return false;
+      }
+      if (themeFilter && h.theme) {
+        const parts = String(themeFilter).split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean);
+        const themes = Array.isArray(h.theme) ? h.theme : [h.theme];
+        const match = parts.length === 0 ? true : parts.some((p: string) => themes.some((t: any) => String(t).toLowerCase().includes(p)));
+        if (!match) return false;
+      }
+      return true;
+    });
+
     return res.status(200).json({
       message: "Hackathons retrieved successfully.",
-      hackathons: filtered
+      hackathons: furtherFiltered
     });
 
   } catch (error: any) {
@@ -193,6 +240,7 @@ export const getHackathonDetailController = async (req: Request, res: Response) 
         submission_deadline,
         max_team_size,
         event_info_json,
+        description,
         banner,
         created_at,
         updated_at
@@ -222,7 +270,8 @@ export const getHackathonDetailController = async (req: Request, res: Response) 
       venue: info.venue || null,
       timezone: info.timezone || null,
       mode: info.mode || null,
-      description: info.description || null,
+      // Prefer top-level description column when present (some admin edits write here)
+      description: data.description || info.description || null,
       theme: info.theme || info.themes || [],
       prizes: info.prizes || null,
       requirements: info.requirements || null,
@@ -245,5 +294,125 @@ export const getHackathonDetailController = async (req: Request, res: Response) 
   } catch (error: any) {
     console.error('Get Hackathon Detail Error:', error.message);
     return res.status(500).json({ message: 'Failed to retrieve hackathon', details: error.message });
+  }
+};
+
+// GET /api/public/users/:id/wins - count leaderboard wins (rank <= 3) for a given user
+export const getUserWinsController = async (req: Request, res: Response): Promise<any> => {
+  try {
+    const userId = req.params.id;
+    if (!userId) return res.status(400).json({ message: 'Missing user id' });
+
+    // 1. Fetch all team ids where this user is a member
+    const { data: memberships, error: mErr } = await supabase
+      .from('TeamMembers')
+      .select('team_id')
+      .eq('user_id', userId);
+
+    if (mErr) throw mErr;
+
+    const teamIds = (memberships || []).map((r: any) => r.team_id).filter(Boolean);
+    if (teamIds.length === 0) {
+      return res.status(200).json({ message: 'Wins calculated', wins: 0, teams: [] });
+    }
+
+    // 2. Count leaderboard rows where team_id in teamIds, rank <= 3 and is_published = true
+    const { data: winsData, error: wErr } = await supabase
+      .from('Leaderboard')
+      .select('team_id, rank, final_score')
+      .in('team_id', teamIds)
+      .lte('rank', 3)
+      .eq('is_published', true);
+
+    if (wErr) throw wErr;
+
+    const winsCount = (winsData || []).length;
+
+    return res.status(200).json({ message: 'Wins calculated', wins: winsCount, teams: winsData || [] });
+  } catch (error: any) {
+    console.error('Controller Error [getUserWinsController]:', (error as any)?.message || error);
+    return res.status(500).json({ message: 'Server Error', details: (error as any)?.message || String(error) });
+  }
+};
+
+// GET /api/public/users/:id/participation - count distinct hackathons the user participated in
+export const getUserParticipationController = async (req: Request, res: Response): Promise<any> => {
+  try {
+    const userId = req.params.id;
+    if (!userId) return res.status(400).json({ message: 'Missing user id' });
+
+    // 1. Teams where the user is a member
+    const { data: memberships, error: mErr } = await supabase
+      .from('TeamMembers')
+      .select('team_id')
+      .eq('user_id', userId);
+
+    if (mErr) throw mErr;
+
+    const teamIds = (memberships || []).map((r: any) => r.team_id).filter(Boolean);
+
+    // 2. Collect hackathon_ids from Teams for those teamIds
+    const hackathonIds = new Set<string | number>();
+    if (teamIds.length > 0) {
+      const { data: teamsData, error: tErr } = await supabase
+        .from('Teams')
+        .select('id, hackathon_id')
+        .in('id', teamIds as any[]);
+      if (tErr) throw tErr;
+      (teamsData || []).forEach((t: any) => { if (t.hackathon_id) hackathonIds.add(String(t.hackathon_id)); });
+    }
+
+    // 3. Also include hackathon_ids from Submissions where team_id in teamIds
+    // Note: Submissions table does not have a user_id column in this schema — rely on team membership
+    if (teamIds.length > 0) {
+      const { data: subsData, error: sErr } = await supabase
+        .from('Submissions')
+        .select('hackathon_id')
+        .in('team_id', teamIds as any[]);
+      if (sErr) throw sErr;
+      (subsData || []).forEach((s: any) => { if (s.hackathon_id) hackathonIds.add(String(s.hackathon_id)); });
+    }
+
+    // 4. Optionally fetch hackathon titles for display
+    const ids = Array.from(hackathonIds);
+    let hackathons: any[] = [];
+    if (ids.length > 0) {
+      const { data: hData, error: hErr } = await supabase
+        .from('Hackathons')
+        .select('id, name')
+        .in('id', ids as any[]);
+      if (!hErr && hData) hackathons = hData;
+    }
+
+    return res.status(200).json({ message: 'Participation calculated', count: hackathonIds.size, hackathons });
+  } catch (error: any) {
+    console.error('Controller Error [getUserParticipationController]:', (error as any)?.message || error);
+    return res.status(500).json({ message: 'Server Error', details: (error as any)?.message || String(error) });
+  }
+};
+
+// ------------------------------------------------------------------
+// GET /api/public/hackathons/:id/leaderboard (Public, per-hackathon)
+// ------------------------------------------------------------------
+export const getPublicHackathonLeaderboardController = async (req: Request, res: Response): Promise<any> => {
+  try {
+    const hackathonId = req.params.id;
+    if (!hackathonId) return res.status(400).json({ message: 'Missing hackathon id' });
+
+    const page = parseInt(req.query.page as string) || 1;
+    const limit = parseInt(req.query.limit as string) || 100; // reasonable default
+
+    const filters = {
+      category: req.query.category as string,
+    };
+
+    // Force published-only for public view
+    const result = await getInternalLeaderboard(page, limit, filters, true, hackathonId);
+
+    return res.status(200).json({ message: 'Public hackathon leaderboard retrieved successfully.', leaderboard: result });
+
+  } catch (error: any) {
+    console.error('Controller Error [getPublicHackathonLeaderboardController]:', error.message);
+    return res.status(500).json({ message: 'Server Error', details: error.message });
   }
 };

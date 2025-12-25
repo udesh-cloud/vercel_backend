@@ -39,14 +39,24 @@ export const createHackathonController = async (req: AuthenticatedRequest, res: 
 
     if (error) throw error;
 
-    // If frontend provided a banner URL, persist it on the created hackathon record
+    // If frontend provided a banner URL or filter metadata, persist it on the created hackathon record
     const bannerUrl = req.body?.banner;
+    const cities = req.body?.cities;
+    const modes = req.body?.modes;
+    const themes = req.body?.themes;
     let finalHackathon = data;
-    if (bannerUrl && data && (data as any).id) {
+    if ((bannerUrl || cities || modes || themes) && data && (data as any).id) {
       try {
+        const updatePayload: any = { updated_at: new Date().toISOString() };
+        if (bannerUrl) updatePayload.banner = bannerUrl;
+        // Accept arrays or comma-separated strings from frontend
+        if (cities !== undefined) updatePayload.cities = Array.isArray(cities) ? cities : (typeof cities === 'string' ? cities.split(',').map((s:any)=>s.trim()).filter(Boolean) : null);
+        if (modes !== undefined) updatePayload.modes = Array.isArray(modes) ? modes : (typeof modes === 'string' ? modes.split(',').map((s:any)=>s.trim()).filter(Boolean) : null);
+        if (themes !== undefined) updatePayload.themes = Array.isArray(themes) ? themes : (typeof themes === 'string' ? themes.split(',').map((s:any)=>s.trim()).filter(Boolean) : null);
+
         const { data: updated, error: upErr } = await supabase
           .from('Hackathons')
-          .update({ banner: bannerUrl, updated_at: new Date().toISOString() })
+          .update(updatePayload)
           .eq('id', (data as any).id)
           .select()
           .single();
@@ -114,8 +124,35 @@ export const updateHackathonController = async (req: Request, res: Response) => 
     if (updatePayload.slug) {
         delete updatePayload.slug;
     }
+    // Accept comma-joined strings for cities/modes/themes from frontend (convert to arrays)
+    if (updatePayload.cities && typeof updatePayload.cities === 'string') {
+      updatePayload.cities = updatePayload.cities.split(',').map((s: string) => s.trim()).filter(Boolean);
+    }
+    if (updatePayload.modes && typeof updatePayload.modes === 'string') {
+      updatePayload.modes = updatePayload.modes.split(',').map((s: string) => s.trim()).filter(Boolean);
+    }
+    if (updatePayload.themes && typeof updatePayload.themes === 'string') {
+      updatePayload.themes = updatePayload.themes.split(',').map((s: string) => s.trim()).filter(Boolean);
+    }
     
-    // Perform the update
+    // If the frontend provided partial `event_info_json`, merge it with existing JSON
+    if (updatePayload.event_info_json && typeof updatePayload.event_info_json === 'object') {
+      // fetch current JSON to avoid overwriting unrelated keys
+      const { data: existingRow, error: fetchErr } = await supabase
+        .from('Hackathons')
+        .select('event_info_json')
+        .eq('id', id)
+        .single();
+      if (fetchErr) {
+        console.warn('Could not fetch existing event_info_json to merge:', fetchErr.message || fetchErr);
+      } else {
+        const existing = existingRow?.event_info_json || {};
+        // shallow merge: incoming keys overwrite existing
+        updatePayload.event_info_json = { ...existing, ...updatePayload.event_info_json };
+      }
+    }
+
+    // Perform the update (now with merged event_info_json if applicable)
     const { data, error } = await supabase
       .from('Hackathons')
       .update({ ...updatePayload, updated_at: new Date().toISOString() })

@@ -100,7 +100,25 @@ const updateHackathonController = (req, res) => __awaiter(void 0, void 0, void 0
         if (updatePayload.slug) {
             delete updatePayload.slug;
         }
-        // Perform the update
+        // If the frontend provided partial `event_info_json`, merge it with existing JSON
+        if (updatePayload.event_info_json && typeof updatePayload.event_info_json === 'object') {
+            // fetch current JSON to avoid overwriting unrelated keys
+            const { data: existingRow, error: fetchErr } = yield supabaseClient_1.supabase
+                .from('Hackathons')
+                .select('event_info_json')
+                .eq('id', id)
+                .single();
+            if (fetchErr) {
+                console.warn('Could not fetch existing event_info_json to merge:', fetchErr.message || fetchErr);
+            }
+            else {
+                const existing = (existingRow === null || existingRow === void 0 ? void 0 : existingRow.event_info_json) || {};
+                // shallow merge: incoming keys overwrite existing
+                updatePayload.event_info_json = Object.assign(Object.assign({}, existing), updatePayload.event_info_json);
+            }
+        }
+
+        // Perform the update (now with merged event_info_json if applicable)
         const { data, error } = yield supabaseClient_1.supabase
             .from('Hackathons')
             .update(Object.assign(Object.assign({}, updatePayload), { updated_at: new Date().toISOString() }))

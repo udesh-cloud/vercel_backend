@@ -8,10 +8,15 @@ import { getAssignedTeamsController,
         submitFinalEvaluationController, 
         updateSubmittedEvaluationController,
         getMyReviewsController,
-        getJudgeEventsController } from "../../controllers/judge/judge.controller";
+        getJudgeEventsController,
+        getInvitationsController,
+        acceptInvitationController,
+        rejectInvitationController,
+        reportSubmissionController } from "../../controllers/judge/judge.controller";
 import { verifyAuthToken } from "../../middlewares/authMiddleware";
 import { requireRole } from "../../middlewares/roleMiddleware";
 import { requireJudgeScope } from "../../middlewares/requireJudgeScope.middleware";
+import { requireJudgeScopeIfPresent } from "../../middlewares/requireJudgeScopeIfPresent.middleware";
 import { requireHackathonId, optionalHackathonId } from "../../middlewares/requireHackathon.middleware";
 import { validateScoreRanges } from "../../utils/evaluation.validation";
 
@@ -24,15 +29,33 @@ router.use(requireRole(["judge"]));
 // Allow judges to list the events they belong to without requiring a currently-selected hackathon
 router.get("/events", getJudgeEventsController);
 
+// Invitation endpoints - accessible without selecting a hackathon
+router.get('/invitations', getInvitationsController);
+router.post('/invitations/:id/accept', acceptInvitationController);
+router.post('/invitations/:id/reject', rejectInvitationController);
+
 // 1. GET /api/judge/assignments (Get Assigned Teams)
-// Use optionalHackathonId to allow fetching all assignments if no hackathon is selected
-router.get("/assignments", requireJudgeScope, optionalHackathonId, getAssignedTeamsController);
+// Allow optional hackathon selection. If not provided, fetch across all hackathons.
+// Order middlewares so optionalHackathonId runs before scope check, and use requireJudgeScopeIfPresent
+router.get("/assignments", optionalHackathonId, requireJudgeScopeIfPresent, getAssignedTeamsController);
 
 // The remaining judge routes expect a selected hackathon (in header/localStorage)
 router.use(requireHackathonId);
 
 // 2. GET /api/judge/dashboard (Judge Dashboard)
 router.get("/dashboard", getJudgeDashboardController);
+
+// 2a. GET /api/judge/notifications (Judge Notifications)
+router.get("/notifications", async (req: any, res: any) => {
+    const { getNotificationsController } = await import('../../controllers/participant/notification.controller');
+    return getNotificationsController(req, res);
+});
+
+// 2b. PATCH /api/judge/notifications/read (Mark notification read)
+router.patch("/notifications/read", async (req: any, res: any) => {
+    const { markNotificationReadController } = await import('../../controllers/participant/notification.controller');
+    return markNotificationReadController(req, res);
+});
 
 // 3. GET /api/judge/submission/:teamId (Get Submission for Evaluation)
 router.get("/submission/:teamId", requireJudgeScope, getSubmissionForEvaluationController);
@@ -56,5 +79,24 @@ router.patch("/evaluation/:teamId/update", requireJudgeScope, validateScoreRange
 
 // 9. GET /api/judge/my-reviews (List Completed and Draft Reviews)
 router.get("/my-reviews", requireJudgeScope, getMyReviewsController);
+
+// 10. GET /api/judge/my-reports (List Reports/Flags Submitted by Judge)
+router.get("/my-reports", async (req: any, res: any) => {
+    const judgeId = req.user?.id;
+    const hackathonId = req.hackathonId;
+    if (!judgeId) return res.status(401).json({ message: 'Unauthorized' });
+    
+    const { getJudgeReports } = await import('../../services/judge/judge.service');
+    try {
+        const reports = await getJudgeReports(judgeId, hackathonId);
+        return res.status(200).json({ message: 'Reports retrieved successfully.', reports });
+    } catch (error: any) {
+        console.error('Error fetching judge reports:', error.message);
+        return res.status(500).json({ message: 'Failed to fetch reports.' });
+    }
+});
+
+// 11. POST /api/judge/report (Report/Flag a Submission)
+router.post("/report", reportSubmissionController);
 
 export default router;

@@ -985,3 +985,114 @@ export const exportTeamsCSVController = async (req: AuthenticatedRequest, res: R
         return res.status(500).json({ message: "Server Error", details: error.message });
     }
 };
+
+// ------------------------------------------------------------------
+// REPORTS/FLAGS CONTROLLERS
+// ------------------------------------------------------------------
+
+// GET /api/admin/reports (List Reports/Flags)
+export const getReportsController = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
+    try {
+        const page = parseInt(req.query.page as string) || 1;
+        const limit = parseInt(req.query.limit as string) || 50;
+        const hackathonId = req.query.hackathon_id as string || (req as any).hackathonId || null;
+        const status = req.query.status as string || null;
+
+        let query = supabase
+            .from('reports')
+            .select('*', { count: 'exact' });
+
+        if (hackathonId) {
+            query = query.eq('hackathon_id', hackathonId);
+        }
+        if (status) {
+            query = query.eq('status', status);
+        }
+
+        const offset = (page - 1) * limit;
+        const { data, error, count } = await query
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit - 1);
+
+        if (error) throw error;
+
+        return res.status(200).json({
+            message: 'Reports retrieved successfully.',
+            reports: data || [],
+            pagination: {
+                totalItems: count || 0,
+                totalPages: Math.ceil((count || 0) / limit),
+                currentPage: page,
+                itemsPerPage: limit
+            }
+        });
+    } catch (error: any) {
+        console.error('Controller Error [getReportsController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+};
+
+// GET /api/admin/reports/count (Get Reports Count)
+export const getReportsCountController = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
+    try {
+        const hackathonId = req.query.hackathon_id as string || (req as any).hackathonId || null;
+
+        let query = supabase
+            .from('reports')
+            .select('*', { count: 'exact', head: true })
+            .eq('status', 'pending'); // Only count pending reports as "critical"
+
+        if (hackathonId) {
+            query = query.eq('hackathon_id', hackathonId);
+        }
+
+        const { count, error } = await query;
+
+        if (error) throw error;
+
+        return res.status(200).json({
+            message: 'Reports count retrieved successfully.',
+            count: count || 0
+        });
+    } catch (error: any) {
+        console.error('Controller Error [getReportsCountController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+};
+
+// PATCH /api/admin/reports/:reportId (Update Report Status)
+export const updateReportStatusController = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
+    try {
+        const { reportId } = req.params;
+        const { status, notes } = req.body;
+
+        if (!reportId) {
+            return res.status(400).json({ message: 'Report ID is required.' });
+        }
+        if (!status || !['pending', 'reviewed', 'resolved', 'dismissed'].includes(status)) {
+            return res.status(400).json({ message: 'Valid status is required (pending, reviewed, resolved, dismissed).' });
+        }
+
+        const { data, error } = await supabase
+            .from('reports')
+            .update({
+                status,
+                admin_notes: notes || null,
+                updated_at: new Date().toISOString(),
+                reviewed_by: req.user?.id || null
+            })
+            .eq('id', reportId)
+            .select()
+            .single();
+
+        if (error) throw error;
+
+        return res.status(200).json({
+            message: 'Report status updated successfully.',
+            report: data
+        });
+    } catch (error: any) {
+        console.error('Controller Error [updateReportStatusController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+};

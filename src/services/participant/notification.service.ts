@@ -1,4 +1,5 @@
 import { supabase } from "../../lib/supabaseClient";
+import { sendEmail, sendTemplateEmail } from "../../utils/email";
 
 // ------------------------------------------------------------------
 // 1. GET NOTIFICATIONS (Filtering and Joining Read Status)
@@ -46,7 +47,6 @@ export const getRelevantNotifications = async (userId: string, userRole: string,
     
     // 1. Get the user's specific attributes (Context)
     const userContext = await getUserContext(userId);
-    console.log('[Notifications Service] User context:', userContext);
 
     // 2. Fetch Candidates from Announcements table (case-insensitive status check)
     // Try both 'sent' and 'Sent' to handle case variations
@@ -57,7 +57,14 @@ export const getRelevantNotifications = async (userId: string, userRole: string,
 
     // Don't filter by hackathon if not provided - show all announcements
     if (hackathonId) {
-        query = query.eq('hackathon_id', hackathonId);
+        // Include announcements for the specific hackathon OR global announcements (hackathon_id IS NULL)
+        // Supabase `.or` accepts a comma-separated list of filters joined with OR
+        try {
+            query = query.or(`hackathon_id.eq.${hackathonId},hackathon_id.is.null`);
+        } catch (e) {
+            // Fallback to strict equality if .or fails for some reason
+            query = query.eq('hackathon_id', hackathonId);
+        }
     }
 
     const { data: notifications, error } = await query;
@@ -67,7 +74,7 @@ export const getRelevantNotifications = async (userId: string, userRole: string,
         throw new Error("Failed to retrieve notifications.");
     }
     
-    console.log('[Notifications Service] Total announcements from DB:', notifications?.length || 0);
+    // total announcements fetched
     
     // Filter by status case-insensitively (sent/Sent/active/Active)
     const validStatuses = ['sent', 'active'];
@@ -75,14 +82,16 @@ export const getRelevantNotifications = async (userId: string, userRole: string,
         n.status && validStatuses.includes(n.status.toLowerCase())
     );
     
-    console.log('[Notifications Service] After status filter:', statusFiltered.length);
+    
 
     // 3. Apply Criteria Filtering (In-Memory)
     //    We filter out notifications where the user doesn't match the specific 'target_criteria'
     const filteredNotifications = statusFiltered.filter((notification: any) => {
+        // debug: log why each notification is accepted/rejected
+        // per-notification checks (debug removed)
         
         // A. Direct Targeting (Allow if target_user_id specifically matches)
-        if (notification.target_user_id && notification.target_user_id === userId) return true;
+        if (notification.target_user_id && (notification.target_user_id === userId || (Array.isArray(notification.target_user_id) && notification.target_user_id.includes && notification.target_user_id.includes(userId)))) return true;
 
         // B. No Criteria (Broadcast) -> Allow
         // If target_criteria is null, undefined, empty object, or empty array, it's a broadcast
@@ -127,7 +136,7 @@ export const getRelevantNotifications = async (userId: string, userRole: string,
         return true;
     });
 
-    console.log('[Notifications Service] After criteria filter:', filteredNotifications.length);
+    
 
     return filteredNotifications;
 };
@@ -139,28 +148,82 @@ export const getRelevantNotifications = async (userId: string, userRole: string,
  * Inserts or updates a record in the UserNotifications table to mark a notification as read.
  */
 export const markNotificationRead = async (userId: string, notificationId: string, hackathonId?: string): Promise<void> => {
-    // Validate the announcement exists and (if provided) belongs to the hackathon
-    let notifQuery: any = supabase
-        .from("Announcements")
-        .select("id")
-        .eq("id", notificationId)
-        .maybeSingle();
+    // The frontend may pass either an Announcement id or a Notifications id.
+    // UserNotifications.notification_id FK references Notifications.id, so
+    // we must ensure we insert a Notifications.id here. Strategy:
+    // 1. If `notificationId` already exists in Notifications, use it.
+    // 2. Else, if it exists as an Announcement, attempt to find a matching
+    //    Notifications row by title+created_at. If none, create one.
+    // 3. Use the resolved Notifications id for the UserNotifications upsert.
 
-    if (hackathonId) notifQuery = notifQuery.eq('hackathon_id', hackathonId);
+    let resolvedNotificationId: string | null = null;
 
-    const { data: notif, error: fetchError } = await notifQuery;
+    try {
+        // 1. Check Notifications table directly
+        const { data: notifRow } = await supabase.from('Notifications').select('id').eq('id', notificationId).maybeSingle();
+        if (notifRow && notifRow.id) {
+            resolvedNotificationId = notifRow.id;
+        }
+    } catch (e) {
+        // ignore and continue to Announcement lookup
+    }
 
-    if (fetchError || !notif) {
-        console.error("Service Error [markNotificationRead/validation]:", fetchError?.message || 'Announcement not found for this hackathon');
-        throw new Error("Announcement not found for this hackathon.");
+    if (!resolvedNotificationId) {
+        // 2. Check Announcements table for the provided id
+        try {
+            let annQuery: any = supabase.from('Announcements').select('id, title, content, created_at, hackathon_id').eq('id', notificationId).maybeSingle();
+            if (hackathonId) annQuery = annQuery.eq('hackathon_id', hackathonId);
+            const { data: annRow, error: annErr } = await annQuery;
+            if (annErr) {
+                console.warn('[markNotificationRead] failed to fetch Announcement:', annErr.message);
+            }
+
+            if (annRow && annRow.id) {
+                // Try find matching Notifications row by title + created_at
+                try {
+                    const { data: matched } = await supabase
+                        .from('Notifications')
+                        .select('id')
+                        .eq('title', annRow.title)
+                        .eq('created_at', annRow.created_at)
+                        .maybeSingle();
+
+                    if (matched && matched.id) {
+                        resolvedNotificationId = matched.id;
+                    } else {
+                        // Create a Notifications row as fallback
+                        const { data: created, error: createErr } = await supabase
+                            .from('Notifications')
+                            .insert([{ title: annRow.title || 'Announcement', content: annRow.content || '', category: 'announcement', created_at: annRow.created_at }])
+                            .select('id')
+                            .maybeSingle();
+
+                        if (createErr) {
+                            console.warn('[markNotificationRead] failed to create Notifications entry:', createErr.message);
+                        } else if (created && (created as any).id) {
+                            resolvedNotificationId = (created as any).id;
+                        }
+                    }
+                } catch (e) {
+                    console.warn('[markNotificationRead] Notifications lookup/create threw:', e);
+                }
+            }
+        } catch (e) {
+            console.warn('[markNotificationRead] Announcement lookup threw:', e);
+        }
+    }
+
+    if (!resolvedNotificationId) {
+        console.error('[markNotificationRead] could not resolve a Notifications id for provided id:', notificationId);
+        throw new Error('Could not resolve notification id for read update.');
     }
 
     // Upsert ensures we create the record if it doesn't exist, or update it if it does
     const { error } = await supabase
-        .from("UserNotifications")
+        .from('UserNotifications')
         .upsert({
             user_id: userId,
-            notification_id: notificationId,
+            notification_id: resolvedNotificationId,
             is_read: true,
             read_at: new Date().toISOString()
         }, { onConflict: 'user_id, notification_id' }); // Conflict resolution key
@@ -168,5 +231,337 @@ export const markNotificationRead = async (userId: string, notificationId: strin
     if (error) {
         console.error("Service Error [markNotificationRead]:", error.message);
         throw new Error("Failed to update notification read status.");
+    }
+};
+
+// ------------------------------------------------------------------
+// 3. SEND SUBMISSION STATUS CHANGE NOTIFICATION
+// ------------------------------------------------------------------
+/**
+ * Creates an announcement targeted to a single user (team leader) and
+ * inserts a corresponding UserNotifications entry so the user sees it
+ * in their notification feed immediately.
+ */
+export const sendSubmissionStatusNotification = async (
+    leaderUserId: string,
+    teamName: string,
+    submissionId: string,
+    newStatus: string,
+    adminNote?: string,
+    hackathonId?: string,
+    submissionTitle?: string
+): Promise<void> => {
+    if (!leaderUserId) return;
+
+    const title = `Submission status updated: ${teamName || 'Your team'}`;
+    const submissionRef = submissionTitle ? `"${submissionTitle}"` : 'Your submission';
+    const body = `${submissionRef} status has been updated to ${newStatus.toUpperCase()}.${adminNote ? ' Note: ' + adminNote : ''}`;
+
+    // Create an announcement targeted at the leader user
+    const { data: inserted, error: insertErr } = await supabase
+        .from('Announcements')
+        .insert([{
+            title,
+            content: body,
+            target_user_id: leaderUserId,
+            hackathon_id: hackathonId || null,
+            status: 'sent',
+            created_at: new Date().toISOString()
+        }])
+        .select('*')
+        .maybeSingle();
+
+    if (insertErr) {
+        console.error('[sendSubmissionStatusNotification] failed to insert announcement:', insertErr.message);
+        return;
+    }
+
+    // Try to resolve the authoritative primary key value for the inserted announcement.
+    // Some deployments have different PK column names (id, announcement_id, etc.),
+    // so re-fetch the announcement row and pick the most likely PK.
+    const createdAt = new Date().toISOString();
+    // If insert returned a row, try to use its created_at to find it; else fall back to the createdAt we constructed.
+    const probeCreatedAt = (inserted && (inserted.created_at || (Array.isArray(inserted) && inserted[0]?.created_at))) || createdAt;
+
+    let fetchedAnn: any = null;
+    try {
+        const { data: fetched, error: fetchErr } = await supabase
+            .from('Announcements')
+            .select('*')
+            .eq('title', title)
+            .eq('created_at', probeCreatedAt)
+            .maybeSingle();
+
+        if (fetchErr) {
+            console.warn('[sendSubmissionStatusNotification] could not fetch announcement after insert:', fetchErr.message);
+        } else {
+            fetchedAnn = fetched;
+        }
+    } catch (e) {
+        console.warn('[sendSubmissionStatusNotification] fetch announcement threw:', e);
+    }
+
+    const insertedRow = fetchedAnn || (Array.isArray(inserted) ? inserted[0] : inserted);
+
+    // Determine candidate PK value: prefer `id`, then any column that endsWith('_id') but is not target_user_id
+    let announcementId: any = null;
+    if (insertedRow) {
+        if (insertedRow.id) announcementId = insertedRow.id;
+        else {
+            const keys = Object.keys(insertedRow || {});
+            for (const k of keys) {
+                if (k === 'target_user_id' || k === 'target_criteria') continue;
+                if (k.toLowerCase() === 'announcement_id' || k.toLowerCase() === 'notification_id') {
+                    announcementId = insertedRow[k];
+                    break;
+                }
+            }
+
+            // fallback: pick the first key ending with _id that's not target_user_id
+            if (!announcementId) {
+                for (const k of keys) {
+                    if (k === 'target_user_id' || k === 'target_criteria') continue;
+                    if (k.endsWith('_id')) {
+                        announcementId = insertedRow[k];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // If we've found a candidate announcementId, insert UserNotifications; otherwise skip to avoid FK violations.
+    // Create a corresponding Notifications row (the UserNotifications table references Notifications.id)
+    let notificationPk: any = null;
+    try {
+        const { data: notifInserted, error: notifErr } = await supabase
+            .from('Notifications')
+            .insert([{
+                title,
+                content: body,
+                category: 'announcement'
+            }])
+            .select('id')
+            .maybeSingle();
+
+        if (notifErr) {
+            console.warn('[sendSubmissionStatusNotification] failed to insert into Notifications table:', notifErr.message);
+        } else if (notifInserted) {
+            if (Array.isArray(notifInserted)) notificationPk = notifInserted[0]?.id ?? null;
+            else notificationPk = (notifInserted as any).id ?? null;
+        }
+    } catch (e) {
+        console.warn('[sendSubmissionStatusNotification] insert into Notifications threw:', e);
+    }
+
+    // Prefer the Notifications PK for UserNotifications to satisfy FK; fallback to announcementId if available
+    const userNotificationId = notificationPk || announcementId;
+
+    if (userNotificationId) {
+        const { error: userNotifErr } = await supabase
+            .from('UserNotifications')
+            .insert([{
+                user_id: leaderUserId,
+                notification_id: userNotificationId,
+                is_read: false,
+                created_at: new Date().toISOString()
+            }]);
+
+        if (userNotifErr) {
+            console.error('[sendSubmissionStatusNotification] failed to insert user notification:', userNotifErr.message);
+        }
+    } else {
+        console.warn('[sendSubmissionStatusNotification] no notification id available; skipping UserNotifications insert to avoid FK error');
+    }
+};
+
+/**
+ * Send submission status notification to all members of a team:
+ * - Inserts an Announcement with `target_criteria: { teamId }` so clients
+ *   filtering via `getRelevantNotifications` will surface it.
+ * - Inserts UserNotifications rows for each member so their feed shows it immediately.
+ * - Sends an email to each team member (if email present).
+ */
+export const sendSubmissionStatusToTeam = async (
+    teamId: string,
+    teamName: string,
+    submissionId: string,
+    newStatus: string,
+    adminNote?: string,
+    hackathonId?: string,
+    submissionTitle?: string
+): Promise<void> => {
+    if (!teamId) return;
+
+    // 1. Fetch team member user IDs and emails
+    const { data: members, error: membersErr } = await supabase
+        .from('TeamMembers')
+        .select('user_id, user:Users(id, email)')
+        .eq('team_id', teamId);
+
+    if (membersErr) {
+        console.error('[sendSubmissionStatusToTeam] failed to fetch team members:', membersErr.message);
+        return;
+    }
+
+    const userRows = (members || []).map((m: any) => ({
+        user_id: m.user_id,
+        email: m.user?.email || null
+    })).filter((r: any) => r.user_id);
+
+    // 2. Create announcement targeted at teamId via target_criteria
+    const title = `Submission status updated: ${teamName || 'Your team'}`;
+    const submissionRef = submissionTitle ? `"${submissionTitle}"` : 'Your submission';
+    const body = `${submissionRef} status has been updated to ${newStatus.toUpperCase()}.${adminNote ? ' Note: ' + adminNote : ''}`;
+
+    const { data: inserted, error: insertErr } = await supabase
+        .from('Announcements')
+        .insert([{
+            title,
+            content: body,
+            target_user_id: null,
+            target_criteria: JSON.stringify({ teamId }),
+            hackathon_id: hackathonId || null,
+            status: 'sent',
+            created_at: new Date().toISOString()
+        }])
+        .select('*')
+        .maybeSingle();
+
+    if (insertErr) {
+        console.error('[sendSubmissionStatusToTeam] failed to insert announcement:', insertErr.message);
+    }
+
+    // Re-resolve inserted announcement row to find authoritative PK column/value
+    const probeCreatedAt = (inserted && (inserted.created_at || (Array.isArray(inserted) && inserted[0]?.created_at))) || new Date().toISOString();
+    let fetchedAnn: any = null;
+    try {
+        const { data: fetched, error: fetchErr } = await supabase
+            .from('Announcements')
+            .select('*')
+            .eq('title', title)
+            .eq('created_at', probeCreatedAt)
+            .maybeSingle();
+
+        if (fetchErr) {
+            console.warn('[sendSubmissionStatusToTeam] could not fetch announcement after insert:', fetchErr.message);
+        } else {
+            fetchedAnn = fetched;
+        }
+    } catch (e) {
+        console.warn('[sendSubmissionStatusToTeam] fetch announcement threw:', e);
+    }
+
+    const insertedRow = fetchedAnn || (Array.isArray(inserted) ? inserted[0] : inserted);
+
+    let announcementId: any = null;
+    if (insertedRow) {
+        if (insertedRow.id) announcementId = insertedRow.id;
+        else {
+            const keys = Object.keys(insertedRow || {});
+            for (const k of keys) {
+                if (k === 'target_user_id' || k === 'target_criteria') continue;
+                if (k.toLowerCase() === 'announcement_id' || k.toLowerCase() === 'notification_id') {
+                    announcementId = insertedRow[k];
+                    break;
+                }
+            }
+
+            if (!announcementId) {
+                for (const k of keys) {
+                    if (k === 'target_user_id' || k === 'target_criteria') continue;
+                    if (k.endsWith('_id')) {
+                        announcementId = insertedRow[k];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Insert UserNotifications for each member and send email
+    if (userRows.length > 0) {
+        // Insert into Notifications table to get a notification id that satisfies FK on UserNotifications
+        let notificationPk: any = null;
+        try {
+            const { data: notifInserted, error: notifErr } = await supabase
+                .from('Notifications')
+                .insert([{
+                    title,
+                    content: body,
+                    category: 'announcement'
+                }])
+                .select('id')
+                .maybeSingle();
+
+            if (notifErr) {
+                console.warn('[sendSubmissionStatusToTeam] failed to insert into Notifications table:', notifErr.message);
+            } else if (notifInserted) {
+                if (Array.isArray(notifInserted)) notificationPk = notifInserted[0]?.id ?? null;
+                else notificationPk = (notifInserted as any).id ?? null;
+            }
+        } catch (e) {
+            console.warn('[sendSubmissionStatusToTeam] insert into Notifications threw:', e);
+        }
+
+        const userNotificationId = notificationPk || announcementId;
+        if (!userNotificationId) {
+            console.warn('[sendSubmissionStatusToTeam] no notification id available; skipping UserNotifications insert to avoid FK error');
+        } else {
+            const userNotifInserts = userRows.map((u: any) => ({
+                user_id: u.user_id,
+                notification_id: userNotificationId,
+                is_read: false,
+                created_at: new Date().toISOString()
+            }));
+
+            const { error: userNotifErr } = await supabase
+                .from('UserNotifications')
+                .insert(userNotifInserts);
+
+            if (userNotifErr) {
+                console.error('[sendSubmissionStatusToTeam] failed to insert user notifications:', userNotifErr.message);
+            }
+        }
+        // Also create per-user Announcements targeted at each member so
+        // `getRelevantNotifications` (which queries Announcements) will surface them
+        try {
+            const perUserAnnouncements = userRows.map((u: any) => ({
+                title,
+                content: body,
+                target_user_id: u.user_id,
+                target_criteria: null,
+                hackathon_id: hackathonId || null,
+                status: 'sent',
+                created_at: new Date().toISOString()
+            }));
+
+            const { data: perAnnRows, error: perAnnErr } = await supabase
+                .from('Announcements')
+                .insert(perUserAnnouncements)
+                .select('*');
+
+            if (perAnnErr) {
+                console.warn('[sendSubmissionStatusToTeam] failed to insert per-user announcements:', perAnnErr.message);
+            }
+        } catch (e) {
+            console.warn('[sendSubmissionStatusToTeam] per-user announcements insert threw:', e);
+        }
+
+        // Send emails in parallel (best-effort)
+        await Promise.all(userRows.map(async (u: any) => {
+            if (!u.email) return;
+            try {
+                await sendTemplateEmail({
+                    to: u.email,
+                    subject: title,
+                    title: title,
+                    bodyHtml: `<p>${body}</p>`,
+                    textFallback: String(body)
+                });
+            } catch (e: any) {
+                console.error('[sendSubmissionStatusToTeam] email to', u.email, 'failed:', e?.message || e);
+            }
+        }));
     }
 };
