@@ -49,14 +49,15 @@ declare module 'express' {
 
     interface Application {
       listen(port?: number | string, callback?: () => void): any;
+      use(path: string, ...handlers: Array<RequestHandler | Application | Router>): Application;
       use(...handlers: Array<RequestHandler | Application | Router>): Application;
       get(path: string, ...handlers: Array<RequestHandler | Router>): Application;
       post(path: string, ...handlers: Array<RequestHandler | Router>): Application;
       put(path: string, ...handlers: Array<RequestHandler | Router>): Application;
       patch(path: string, ...handlers: Array<RequestHandler | Router>): Application;
       delete(path: string, ...handlers: Array<RequestHandler | Router>): Application;
-      static(root: string, options?: any): any;
-      json(): any;
+      static(root: string, options?: { setHeaders?: (res: any, filePath?: string) => void } & any): RequestHandler;
+      json(): RequestHandler;
       Router(): Router;
     }
 
@@ -78,8 +79,8 @@ declare module 'express' {
 
     function Router(): Router;
     // express-level helpers like express.json() and express.static()
-    function json(): any;
-    function static(root: string, options?: any): any;
+    function json(): RequestHandler;
+    function static(root: string, options?: { setHeaders?: (res: any, filePath?: string) => void } & any): RequestHandler;
   }
 
   export type Request = express.Request;
@@ -140,7 +141,11 @@ declare module 'multer' {
   function multer(options?: Options): Multer;
   
   namespace multer {
-    function diskStorage(options: any): any;
+    function diskStorage(options: {
+      destination?: (req: any, file: any, cb: (err: any, dest?: string) => void) => void;
+      filename?: (req: any, file: any, cb: (err: any, name?: string) => void) => void;
+      [k: string]: any;
+    }): any;
     function memoryStorage(): any;
   }
 

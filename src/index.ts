@@ -70,7 +70,7 @@ app.use('/api/public', publicRoutes);
 import path from 'path';
 // Serve uploaded static files and set permissive headers for cross-origin embedding
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads'), {
-    setHeaders: (res) => {
+    setHeaders: (res: any) => {
         // Allow the frontend to embed/consume these images from a different origin during development
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
         // Mirror CORS for static assets as an extra precaution
