@@ -2,3 +2,5 @@
 /.env
 /0001_init_schema.sql
 /schema_dbnizodalceavjongmij.sql
+# Ignore compiled distribution files
+dist/
