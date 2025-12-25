@@ -17,6 +17,7 @@ declare module 'express' {
       body?: any;
       params?: any;
       query?: any;
+      url?: string;
       headers?: any;
       cookies?: any;
       user?: any;
@@ -45,7 +46,7 @@ declare module 'express' {
     type RequestHandler = (req: Request, res: Response, next?: NextFunction) => any;
 
     interface Application {
-      listen(port: number, callback?: () => void): any;
+      listen(port?: number | string, callback?: () => void): any;
       use(...handlers: Array<RequestHandler | Application | Router | any>): Application;
       get(path: string, ...handlers: Array<RequestHandler | any>): Application;
       post(path: string, ...handlers: Array<RequestHandler | any>): Application;
@@ -146,6 +147,20 @@ declare namespace Express {
     array(fieldName: string, maxCount?: number): any;
     fields(fields: any[]): any;
     any(): any;
+  }
+  
+  namespace Multer {
+    interface File {
+      fieldname: string;
+      originalname: string;
+      encoding: string;
+      mimetype: string;
+      size?: number;
+      destination?: string;
+      filename?: string;
+      path?: string;
+      buffer?: Buffer;
+    }
   }
 }
 
