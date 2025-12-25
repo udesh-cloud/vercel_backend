@@ -47,24 +47,24 @@ declare module 'express' {
 
     interface Application {
       listen(port?: number | string, callback?: () => void): any;
-      use(...handlers: Array<RequestHandler | Application | Router | any>): Application;
-      get(path: string, ...handlers: Array<RequestHandler | any>): Application;
-      post(path: string, ...handlers: Array<RequestHandler | any>): Application;
-      put(path: string, ...handlers: Array<RequestHandler | any>): Application;
-      patch(path: string, ...handlers: Array<RequestHandler | any>): Application;
-      delete(path: string, ...handlers: Array<RequestHandler | any>): Application;
+      use(...handlers: Array<RequestHandler | Application | Router>): Application;
+      get(path: string, ...handlers: Array<RequestHandler | Router>): Application;
+      post(path: string, ...handlers: Array<RequestHandler | Router>): Application;
+      put(path: string, ...handlers: Array<RequestHandler | Router>): Application;
+      patch(path: string, ...handlers: Array<RequestHandler | Router>): Application;
+      delete(path: string, ...handlers: Array<RequestHandler | Router>): Application;
       static(root: string, options?: any): any;
       json(): any;
       Router(): Router;
     }
 
     interface Router {
-      use(...handlers: Array<RequestHandler | any>): Router;
-      get(path: string, ...handlers: Array<RequestHandler | any>): Router;
-      post(path: string, ...handlers: Array<RequestHandler | any>): Router;
-      put(path: string, ...handlers: Array<RequestHandler | any>): Router;
-      patch(path: string, ...handlers: Array<RequestHandler | any>): Router;
-      delete(path: string, ...handlers: Array<RequestHandler | any>): Router;
+      use(...handlers: Array<RequestHandler | Router>): Router;
+      get(path: string, ...handlers: Array<RequestHandler | Router>): Router;
+      post(path: string, ...handlers: Array<RequestHandler | Router>): Router;
+      put(path: string, ...handlers: Array<RequestHandler | Router>): Router;
+      patch(path: string, ...handlers: Array<RequestHandler | Router>): Router;
+      delete(path: string, ...handlers: Array<RequestHandler | Router>): Router;
     }
 
     interface Multer {
@@ -80,6 +80,11 @@ declare module 'express' {
     function static(root: string, options?: any): any;
   }
 
+  export type Request = express.Request;
+  export type Response = express.Response;
+  export type NextFunction = express.NextFunction;
+  export type Router = express.Router;
+  export type Application = express.Application;
   export = express;
 }
 
@@ -164,18 +169,7 @@ declare namespace Express {
   }
 }
 
-// Provide named exports for `Request`/`Response` so files using
-// `import { Request, Response } from 'express'` compile.
-declare module 'express' {
-  import * as core from 'express-serve-static-core';
-  export type Request = core.Request;
-  export type Response = core.Response;
-  export type NextFunction = core.NextFunction;
-  export type Router = core.Router;
-  export type Application = core.Application;
-  const express: any;
-  export default express;
-}
+// (named types are exported above within the same "express" declaration)
 
 declare module 'nodemailer' {
   export function createTransport(options: any): any;
