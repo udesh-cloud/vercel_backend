@@ -1,51 +1,80 @@
 // Comprehensive shim declarations for Express and related modules
 declare module 'express' {
-  export interface Request {
-    body?: any;
-    params?: any;
-    query?: any;
-    headers?: any;
-    cookies?: any;
-    user?: any;
-    protocol?: string;
-    ip?: string;
-    get(name: string): string | undefined;
-    header(name: string): string | undefined;
+  function express(): express.Application;
+
+  namespace express {
+    interface CookieOptions {
+      maxAge?: number;
+      signed?: boolean;
+      httpOnly?: boolean;
+      secure?: boolean;
+      path?: string;
+      domain?: string;
+      sameSite?: boolean | 'lax' | 'strict' | 'none';
+    }
+
+    interface Request {
+      body?: any;
+      params?: any;
+      query?: any;
+      headers?: any;
+      cookies?: any;
+      user?: any;
+      protocol?: string;
+      ip?: string;
+      get(name: string): string | undefined;
+      header(name: string): string | undefined;
+    }
+
+    interface Response {
+      status(code: number): Response;
+      json(body?: any): Response;
+      send(body?: any): Response;
+      sendStatus(code: number): Response;
+      setHeader(name: string, value: string | string[]): Response;
+      getHeader(name: string): string | number | string[] | undefined;
+      cookie(name: string, value: any, options?: CookieOptions): Response;
+      clearCookie(name: string, options?: CookieOptions): Response;
+      set(field: string | Record<string, string>, val?: string): Response;
+    }
+
+    interface NextFunction {
+      (err?: any): void;
+    }
+
+    interface Application {
+      listen(port: number, callback?: () => void): any;
+      use(...handlers: any[]): Application;
+      get(path: string, ...handlers: any[]): Application;
+      post(path: string, ...handlers: any[]): Application;
+      put(path: string, ...handlers: any[]): Application;
+      patch(path: string, ...handlers: any[]): Application;
+      delete(path: string, ...handlers: any[]): Application;
+      static(root: string, options?: any): any;
+      json(): any;
+      Router(): Router;
+    }
+
+    interface Router {
+      use(...handlers: any[]): Router;
+      get(path: string, ...handlers: any[]): Router;
+      post(path: string, ...handlers: any[]): Router;
+      put(path: string, ...handlers: any[]): Router;
+      patch(path: string, ...handlers: any[]): Router;
+      delete(path: string, ...handlers: any[]): Router;
+    }
+
+    interface Multer {
+      single(fieldName: string): any;
+      array(fieldName: string, maxCount?: number): any;
+      fields(fields: any[]): any;
+      any(): any;
+    }
+
+    function Router(): Router;
   }
 
-  export interface Response {
-    status(code: number): Response;
-    json(body?: any): Response;
-    send(body?: any): Response;
-    sendStatus(code: number): Response;
-    setHeader(name: string, value: string | string[]): Response;
-  }
-
-  export interface NextFunction {
-    (err?: any): void;
-  }
-
-  export interface Application {
-    listen(port: number, callback?: () => void): any;
-    use(...handlers: any[]): Application;
-    get(path: string, ...handlers: any[]): Application;
-    post(path: string, ...handlers: any[]): Application;
-    put(path: string, ...handlers: any[]): Application;
-    patch(path: string, ...handlers: any[]): Application;
-    delete(path: string, ...handlers: any[]): Application;
-  }
-
-  export interface Router {
-    use(...handlers: any[]): Router;
-    get(path: string, ...handlers: any[]): Router;
-    post(path: string, ...handlers: any[]): Router;
-    put(path: string, ...handlers: any[]): Router;
-    patch(path: string, ...handlers: any[]): Router;
-    delete(path: string, ...handlers: any[]): Router;
-  }
-
-  function Router(): Router;
-  export default function express(): Application;
+  export = express;
 }
 
 declare module 'cors' {
