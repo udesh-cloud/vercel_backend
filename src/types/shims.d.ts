@@ -42,26 +42,28 @@ declare module 'express' {
       (err?: any): void;
     }
 
+    type RequestHandler = (req: Request, res: Response, next?: NextFunction) => any;
+
     interface Application {
       listen(port: number, callback?: () => void): any;
-      use(...handlers: any[]): Application;
-      get(path: string, ...handlers: any[]): Application;
-      post(path: string, ...handlers: any[]): Application;
-      put(path: string, ...handlers: any[]): Application;
-      patch(path: string, ...handlers: any[]): Application;
-      delete(path: string, ...handlers: any[]): Application;
+      use(...handlers: Array<RequestHandler | Application | Router | any>): Application;
+      get(path: string, ...handlers: Array<RequestHandler | any>): Application;
+      post(path: string, ...handlers: Array<RequestHandler | any>): Application;
+      put(path: string, ...handlers: Array<RequestHandler | any>): Application;
+      patch(path: string, ...handlers: Array<RequestHandler | any>): Application;
+      delete(path: string, ...handlers: Array<RequestHandler | any>): Application;
       static(root: string, options?: any): any;
       json(): any;
       Router(): Router;
     }
 
     interface Router {
-      use(...handlers: any[]): Router;
-      get(path: string, ...handlers: any[]): Router;
-      post(path: string, ...handlers: any[]): Router;
-      put(path: string, ...handlers: any[]): Router;
-      patch(path: string, ...handlers: any[]): Router;
-      delete(path: string, ...handlers: any[]): Router;
+      use(...handlers: Array<RequestHandler | any>): Router;
+      get(path: string, ...handlers: Array<RequestHandler | any>): Router;
+      post(path: string, ...handlers: Array<RequestHandler | any>): Router;
+      put(path: string, ...handlers: Array<RequestHandler | any>): Router;
+      patch(path: string, ...handlers: Array<RequestHandler | any>): Router;
+      delete(path: string, ...handlers: Array<RequestHandler | any>): Router;
     }
 
     interface Multer {
@@ -138,14 +140,12 @@ declare module 'multer' {
 }
 
 // Ensure global Express namespace has Multer type for code referencing global.Express.Multer
-declare global {
-  namespace Express {
-    interface Multer {
-      single(fieldName: string): any;
-      array(fieldName: string, maxCount?: number): any;
-      fields(fields: any[]): any;
-      any(): any;
-    }
+declare namespace Express {
+  interface Multer {
+    single(fieldName: string): any;
+    array(fieldName: string, maxCount?: number): any;
+    fields(fields: any[]): any;
+    any(): any;
   }
 }
 
