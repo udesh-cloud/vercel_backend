@@ -42,7 +42,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.getJudgeEventsController = exports.getMyReviewsController = exports.updateSubmittedEvaluationController = exports.submitFinalEvaluationController = exports.getEvaluationStatusController = exports.getEvaluationDraftController = exports.saveEvaluationDraftController = exports.getSubmissionForEvaluationController = exports.getJudgeDashboardController = exports.getAssignedTeamsController = void 0;
+exports.reportSubmissionController = exports.rejectInvitationController = exports.acceptInvitationController = exports.getInvitationsController = exports.getJudgeEventsController = exports.getMyReviewsController = exports.updateSubmittedEvaluationController = exports.submitFinalEvaluationController = exports.getEvaluationStatusController = exports.getEvaluationDraftController = exports.saveEvaluationDraftController = exports.getSubmissionForEvaluationController = exports.getJudgeDashboardController = exports.getAssignedTeamsController = void 0;
 const judge_service_1 = require("../../services/judge/judge.service");
 const judge_service_2 = require("../../services/judge/judge.service");
 // GET /api/judge/assignments (Get Assigned Teams List)
@@ -150,7 +150,9 @@ const saveEvaluationDraftController = (req, res) => __awaiter(void 0, void 0, vo
         // 1. Security Check: Verify Assignment & Get Submission ID
         // Reuse getSubmissionForEvaluation service logic to perform assignment check (403 error)
         const submission = yield (0, judge_service_1.getSubmissionForEvaluation)(judgeId, teamId, hackathonId);
-        if (!submission || submission.status !== 'submitted') {
+        const allowedStatuses = ['submitted', 'accepted', 'published', 'public'];
+        const subStatus = String((submission === null || submission === void 0 ? void 0 : submission.status) || '').toLowerCase();
+        if (!submission || !allowedStatuses.includes(subStatus)) {
             return res.status(400).json({ message: "Cannot draft evaluation: Team has not submitted a final project." });
         }
         // **NEW LOGIC: Fetch the required assignment_id**
@@ -242,7 +244,9 @@ const submitFinalEvaluationController = (req, res) => __awaiter(void 0, void 0, 
         // 1. Security Check: Verify Assignment & Get Submission ID
         // This reuse ensures assignment is checked and team has submitted.
         const submission = yield (0, judge_service_1.getSubmissionForEvaluation)(judgeId, teamId, hackathonId);
-        if (!submission || submission.status !== 'submitted') {
+        const allowedStatuses = ['submitted', 'accepted', 'published', 'public'];
+        const subStatus = String((submission === null || submission === void 0 ? void 0 : submission.status) || '').toLowerCase();
+        if (!submission || !allowedStatuses.includes(subStatus)) {
             return res.status(400).json({ message: "Cannot submit: Team has not submitted a final project." });
         }
         // 2. Lock Check: Ensure evaluation is not already submitted (Idempotency check)
@@ -349,3 +353,107 @@ const getJudgeEventsController = (req, res) => __awaiter(void 0, void 0, void 0,
     }
 });
 exports.getJudgeEventsController = getJudgeEventsController;
+// GET /api/judge/invitations (List pending invitations for judge)
+const getInvitationsController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const judgeId = req.user.id;
+        const invites = yield (0, judge_service_1.getInvitations)(judgeId);
+        return res.status(200).json({ message: 'Invitations retrieved.', invitations: invites });
+    }
+    catch (error) {
+        console.error('Controller Error [getInvitationsController]:', error.message);
+        return res.status(500).json({ message: 'Server Error' });
+    }
+});
+exports.getInvitationsController = getInvitationsController;
+// POST /api/judge/invitations/:id/accept
+const acceptInvitationController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const judgeId = req.user.id;
+        const invitationId = req.params.id;
+        if (!invitationId)
+            return res.status(400).json({ message: 'Invitation id required.' });
+        const result = yield (0, judge_service_1.acceptInvitation)(invitationId, judgeId);
+        return res.status(200).json({ message: 'Invitation accepted.', result });
+    }
+    catch (error) {
+        console.error('Controller Error [acceptInvitationController]:', error.message);
+        if (error.message.includes('Forbidden'))
+            return res.status(403).json({ message: error.message });
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+});
+exports.acceptInvitationController = acceptInvitationController;
+// POST /api/judge/invitations/:id/reject
+const rejectInvitationController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const judgeId = req.user.id;
+        const invitationId = req.params.id;
+        if (!invitationId)
+            return res.status(400).json({ message: 'Invitation id required.' });
+        const result = yield (0, judge_service_1.rejectInvitation)(invitationId, judgeId);
+        return res.status(200).json({ message: 'Invitation rejected.', invitation: result });
+    }
+    catch (error) {
+        console.error('Controller Error [rejectInvitationController]:', error.message);
+        if (error.message.includes('Forbidden'))
+            return res.status(403).json({ message: error.message });
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+});
+exports.rejectInvitationController = rejectInvitationController;
+// POST /api/judge/report (Report/Flag a Submission)
+const reportSubmissionController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const judgeId = req.user.id;
+        const { team_id, subject, message, hackathon_id, team_name, submission_title } = req.body;
+        if (!team_id || !subject || !message) {
+            return res.status(400).json({ message: 'Team ID, subject, and message are required.' });
+        }
+        // Import supabase directly here to avoid circular dependency
+        const { supabase } = yield Promise.resolve().then(() => __importStar(require('../../lib/supabaseClient')));
+        // Get judge info
+        const { data: judgeData } = yield supabase
+            .from('Users')
+            .select('first_name, last_name, email')
+            .eq('id', judgeId)
+            .single();
+        const judgeName = judgeData ? `${judgeData.first_name || ''} ${judgeData.last_name || ''}`.trim() : 'Unknown Judge';
+        // Insert the report into a Reports table
+        const { data: report, error } = yield supabase
+            .from('reports')
+            .insert({
+            reporter_id: judgeId,
+            reporter_type: 'judge',
+            reporter_name: judgeName,
+            team_id: team_id,
+            team_name: team_name || null,
+            hackathon_id: hackathon_id || null,
+            subject: subject,
+            message: message,
+            submission_title: submission_title || null,
+            status: 'pending',
+            created_at: new Date().toISOString()
+        })
+            .select()
+            .single();
+        if (error) {
+            console.error('Error inserting report:', error);
+            // If table doesn't exist, create it
+            if (error.code === '42P01') {
+                // Try to create the table
+                console.log('Reports table may not exist, attempting to create...');
+            }
+            throw error;
+        }
+        return res.status(201).json({
+            message: 'Report submitted successfully.',
+            report: report
+        });
+    }
+    catch (error) {
+        console.error('Controller Error [reportSubmissionController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+});
+exports.reportSubmissionController = reportSubmissionController;

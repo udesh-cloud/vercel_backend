@@ -12,7 +12,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.updateEmailPreferencesController = exports.updatePasswordController = exports.editMyProfile = exports.verifyEmail = exports.me = exports.logout = exports.login = exports.signup = exports.COOKIE_OPTIONS = void 0;
+exports.getUserById = exports.updateEmailPreferencesController = exports.updatePasswordController = exports.editMyProfile = exports.verifyEmail = exports.me = exports.logout = exports.login = exports.signup = exports.COOKIE_OPTIONS = void 0;
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const crypto_1 = __importDefault(require("crypto"));
 const dotenv_1 = __importDefault(require("dotenv"));
@@ -93,13 +93,20 @@ const signup = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
         const verificationToken = crypto_1.default.randomBytes(32).toString("hex");
         const expires_in_seconds = 86400;
         yield redisClient_1.default.set(`verify_email:${verificationToken}`, user.id, "EX", expires_in_seconds);
-        // F. Send Email
+        // F. Send Email using templated HTML (do not print raw token in the body)
         const verificationLink = `${process.env.FRONTEND_URL}/auth/verify-email?token=${verificationToken}`;
-        yield (0, email_1.sendEmail)({
+        const bodyHtml = `<p>Welcome to HackOnX! Click the button below to verify your email and start your team registration.</p>`;
+        // Use templated email helper which centers a prominent button. The raw token is not exposed in the visible text.
+        yield (0, email_1.sendTemplateEmail)({
             to: user.email,
             subject: "Verify your HackOnX Account",
-            html: `<p>Welcome to HackOnX! Click below to verify your email and start your team registration:</p>
-             <a href="${verificationLink}">${verificationLink}</a>`,
+            title: 'Verify your HackOnX Account',
+            preheader: 'Click the button to verify your email',
+            bodyHtml,
+            buttonText: 'Verify Email',
+            buttonUrl: verificationLink,
+            footerHtml: `If the button doesn't work, <a href="${verificationLink}">click here</a> to verify your account.`,
+            textFallback: `If the button doesn't work, open this link in your browser: ${verificationLink}`,
         });
         return res.status(201).json({
             message: "Success! User created. Please check your email to verify your account."
@@ -117,13 +124,10 @@ const login = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
         const { email, password } = req.body;
         if (!email || !password)
             return res.status(400).json({ message: "Email and password are required" });
-        // A. Fetch User + Profile Joined
+        // A. Fetch User (auth fields)
         const { data: users, error } = yield supabaseClient_1.supabase
             .from("Users")
-            .select(`
-        id, email, password, role, is_verified,
-        Profiles (first_name, last_name, avatar_url)
-      `)
+            .select(`id, email, password, role, is_verified`)
             .eq("email", email)
             .limit(1);
         if (error)
@@ -141,8 +145,15 @@ const login = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
         const isMatch = yield bcryptjs_1.default.compare(password, user.password);
         if (!isMatch)
             return res.status(401).json({ message: "Invalid password" });
-        // Flatten the profile data for the frontend response
-        const profile = Array.isArray(user.Profiles) ? user.Profiles[0] : user.Profiles;
+        // Fetch profile separately to avoid ambiguous relationship errors
+        const { data: profileRow, error: profileErr } = yield supabaseClient_1.supabase
+            .from('Profiles')
+            .select('first_name, last_name, avatar_url')
+            .eq('user_id', user.id)
+            .maybeSingle();
+        if (profileErr)
+            console.warn('Could not fetch profile during login:', profileErr.message || profileErr);
+        const profile = profileRow || null;
         // D. Generate Token (Payload includes user ID and essential role for RBAC)
         const token = (0, jwt_1.generateToken)({
             uid: user.id,
@@ -200,22 +211,27 @@ const me = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
         if (!req.user || !req.user.id) {
             return res.status(401).json({ message: "Unauthorized: User session invalid." });
         }
-        // Fetch full user details from the database
-        const { data: userRecord, error } = yield supabaseClient_1.supabase
+        // Fetch basic user details
+        const { data: userRecord, error: userErr } = yield supabaseClient_1.supabase
             .from("Users")
-            .select(`
-                id, email, role,
-                Profiles (first_name, last_name, avatar_url, bio, github_url)
-            `)
+            .select('id, email, role')
             .eq("id", req.user.id)
             .single();
-        if (error || !userRecord) {
-            console.error("ME fetch error:", error);
+        if (userErr || !userRecord) {
+            console.error("ME fetch error:", userErr);
             return res.status(404).json({ message: "User not found." });
         }
+        // Fetch profile separately to avoid ambiguous relationship errors
+        const { data: profileRow, error: profileErr } = yield supabaseClient_1.supabase
+            .from('Profiles')
+            .select('first_name, last_name, avatar_url, banner_url, bio, github_url, linkedin_url, phone, badges, skills, tech_stack, experiences, projects, education, achievements, portfolio_url, website_url, timezone, location, availability, languages, social_links, resume_url, profile_completed_at, is_profile_complete')
+            .eq('user_id', req.user.id)
+            .maybeSingle();
+        if (profileErr)
+            console.warn('ME profile fetch warning:', profileErr.message || profileErr);
         return res.status(200).json({
             message: "User details retrieved successfully.",
-            user: userRecord, // Frontend will access user.Profiles.first_name
+            user: Object.assign(Object.assign({}, userRecord), { Profiles: profileRow || null }), // keep `Profiles` key for frontend compatibility
         });
     }
     catch (err) {
@@ -272,7 +288,25 @@ const editMyProfile = (req, res) => __awaiter(void 0, void 0, void 0, function* 
             "bio",
             "phone",
             "linkedin_url",
-            "github_url"
+            "github_url",
+            "badges",
+            "skills",
+            "tech_stack",
+            "experiences",
+            "projects",
+            "education",
+            "achievements",
+            "portfolio_url",
+            "website_url",
+            "timezone",
+            "location",
+            "availability",
+            "languages",
+            "social_links",
+            "resume_url",
+            "banner_url",
+            "profile_completed_at",
+            "is_profile_complete"
         ];
         // 2. Filter the Input
         // Only keep keys that are in the allowedFields list
@@ -282,6 +316,20 @@ const editMyProfile = (req, res) => __awaiter(void 0, void 0, void 0, function* 
                 filteredUpdates[key] = updates[key];
             }
         });
+        // 2b. Handle small Users table updates (display_name / pronouns)
+        const userUpdates = {};
+        if (updates.display_name)
+            userUpdates.display_name = updates.display_name;
+        if (updates.pronouns)
+            userUpdates.pronouns = updates.pronouns;
+        if (Object.keys(userUpdates).length > 0) {
+            const { error: userUpdateError } = yield supabaseClient_1.supabase
+                .from('Users')
+                .update(userUpdates)
+                .eq('id', userId);
+            if (userUpdateError)
+                throw userUpdateError;
+        }
         if (Object.keys(filteredUpdates).length === 0) {
             return res.status(400).json({ message: "Invalid fields provided. You can only edit profile details." });
         }
@@ -289,12 +337,12 @@ const editMyProfile = (req, res) => __awaiter(void 0, void 0, void 0, function* 
         const { data: existingProfile, error: fetchError } = yield supabaseClient_1.supabase
             .from("Profiles")
             .select("first_name, last_name") // Only need the required fields
-            .eq("id", userId)
+            .eq("user_id", userId)
             .maybeSingle(); // Use maybeSingle to get null if 0 rows
         if (fetchError)
             throw fetchError;
         // 3. Create the Final Payload for UPSERT
-        let upsertPayload = Object.assign({ id: userId }, filteredUpdates);
+        let upsertPayload = Object.assign({ user_id: userId }, filteredUpdates);
         if (!existingProfile) {
             // SCENARIO: Profile is MISSING (user migrated or profile creation failed)
             // We must ensure first_name and last_name are provided, or fail.
@@ -311,19 +359,38 @@ const editMyProfile = (req, res) => __awaiter(void 0, void 0, void 0, function* 
             upsertPayload.first_name = updates.first_name || existingProfile.first_name;
             upsertPayload.last_name = updates.last_name || existingProfile.last_name;
         }
-        // 4. Perform UPSERT
-        upsertPayload.updated_at = new Date().toISOString(); // Add timestamp last
-        const { data: updatedProfile, error: updateError } = yield supabaseClient_1.supabase
-            .from("Profiles")
-            .upsert(upsertPayload)
-            .select()
-            .single();
-        if (updateError)
-            throw updateError;
-        return res.status(200).json({
-            message: "Profile updated successfully.",
-            profile: updatedProfile,
-        });
+        // 4. Perform update or insert to avoid unique constraint conflicts on user_id
+        const timestamp = new Date().toISOString();
+        if (existingProfile) {
+            // Update existing profile by user_id
+            const { data: updatedProfile, error: updateError } = yield supabaseClient_1.supabase
+                .from("Profiles")
+                .update(Object.assign(Object.assign({}, filteredUpdates), { first_name: upsertPayload.first_name, last_name: upsertPayload.last_name, updated_at: timestamp }))
+                .eq('user_id', userId)
+                .select()
+                .single();
+            if (updateError)
+                throw updateError;
+            return res.status(200).json({
+                message: "Profile updated successfully.",
+                profile: updatedProfile,
+            });
+        }
+        else {
+            // Insert new profile row with user_id
+            const insertPayload = Object.assign(Object.assign({ user_id: userId }, filteredUpdates), { first_name: upsertPayload.first_name, last_name: upsertPayload.last_name, updated_at: timestamp });
+            const { data: insertedProfile, error: insertError } = yield supabaseClient_1.supabase
+                .from('Profiles')
+                .insert(insertPayload)
+                .select()
+                .single();
+            if (insertError)
+                throw insertError;
+            return res.status(200).json({
+                message: 'Profile created successfully.',
+                profile: insertedProfile,
+            });
+        }
     }
     catch (error) {
         console.error("Edit Profile Error:", error.message);
@@ -399,3 +466,91 @@ const updateEmailPreferencesController = (req, res) => __awaiter(void 0, void 0,
     }
 });
 exports.updateEmailPreferencesController = updateEmailPreferencesController;
+// GET /api/auth/user/:id - fetch a user's public profile (protected)
+const getUserById = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const { id } = req.params;
+        if (!id)
+            return res.status(400).json({ message: 'User id is required' });
+        const { data: userRecord, error: fetchError } = yield supabaseClient_1.supabase
+            .from('Users')
+            .select('id, email, role, is_verified, created_at')
+            .eq('id', id)
+            .maybeSingle();
+        if (fetchError)
+            throw fetchError;
+        if (!userRecord)
+            return res.status(404).json({ message: 'User not found' });
+        const { data: profileRow, error: profileErr } = yield supabaseClient_1.supabase
+            .from('Profiles')
+            .select('first_name, last_name, avatar_url, banner_url, bio, github_url, linkedin_url, phone, badges, skills, tech_stack, experiences, projects, education, achievements, portfolio_url, website_url, timezone, location, availability, languages, social_links, resume_url, profile_completed_at, is_profile_complete')
+            .eq('user_id', id)
+            .maybeSingle();
+        if (profileErr)
+            console.warn('Warning fetching profile in getUserById:', profileErr.message || profileErr);
+        const profile = profileRow || null;
+        // Build participation history: teams the user has been part of with hackathon info
+        let participation_history = [];
+        try {
+            const { data: memberships, error: memErr } = yield supabaseClient_1.supabase
+                .from('TeamMembers')
+                .select('team_id')
+                .eq('user_id', id);
+            if (!memErr && memberships && memberships.length > 0) {
+                const teamIds = memberships.map((m) => m.team_id).filter(Boolean);
+                const { data: teams, error: teamsErr } = yield supabaseClient_1.supabase
+                    .from('Teams')
+                    .select('id, name, hackathon_id, leader_id')
+                    .in('id', teamIds);
+                if (!teamsErr && teams) {
+                    const hackathonIds = Array.from(new Set(teams.map((t) => t.hackathon_id).filter(Boolean)));
+                    const { data: hacks, error: hacksErr } = yield supabaseClient_1.supabase
+                        .from('Hackathons')
+                        .select('id, slug, start_date')
+                        .in('id', hackathonIds);
+                    const hacksById = {};
+                    if (!hacksErr && hacks) {
+                        hacks.forEach((h) => (hacksById[h.id] = h));
+                    }
+                    participation_history = teams.map((team) => {
+                        const hack = hacksById[team.hackathon_id];
+                        return {
+                            team_id: team.id,
+                            team_name: team.name,
+                            hackathon_id: team.hackathon_id,
+                            hackathon_name: (hack === null || hack === void 0 ? void 0 : hack.slug) || null,
+                            role: String(team.leader_id) === String(id) ? 'Leader' : 'Member',
+                            year: (hack === null || hack === void 0 ? void 0 : hack.start_date) ? new Date(hack.start_date).getFullYear() : null,
+                        };
+                    });
+                }
+            }
+        }
+        catch (e) {
+            console.warn('Could not build participation_history for user', id, (e === null || e === void 0 ? void 0 : e.message) || e);
+            participation_history = [];
+        }
+        const result = {
+            id: userRecord.id,
+            email: userRecord.email,
+            role: userRecord.role,
+            is_verified: userRecord.is_verified,
+            first_name: (profile === null || profile === void 0 ? void 0 : profile.first_name) || null,
+            last_name: (profile === null || profile === void 0 ? void 0 : profile.last_name) || null,
+            avatar_url: (profile === null || profile === void 0 ? void 0 : profile.avatar_url) || null,
+            bio: (profile === null || profile === void 0 ? void 0 : profile.bio) || null,
+            github_url: (profile === null || profile === void 0 ? void 0 : profile.github_url) || null,
+            linkedin_url: (profile === null || profile === void 0 ? void 0 : profile.linkedin_url) || null,
+            phone: (profile === null || profile === void 0 ? void 0 : profile.phone) || null,
+            location: (profile === null || profile === void 0 ? void 0 : profile.location) || null,
+            created_at: userRecord.created_at,
+            participation_history,
+        };
+        return res.status(200).json({ user: result });
+    }
+    catch (error) {
+        console.error('Get User By Id Error:', error.message);
+        return res.status(500).json({ message: 'Server Error', error: error.message });
+    }
+});
+exports.getUserById = getUserById;

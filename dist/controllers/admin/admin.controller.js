@@ -9,13 +9,14 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.exportTeamsCSVController = exports.getAuditLogsController = exports.updatePlatformSettingsController = exports.getPlatformSettingsController = exports.getStateCollegeBreakdownController = exports.getAnalyticsDetailController = exports.getAnalyticsOverviewController = exports.getAnnouncementsListController = exports.scheduleAnnouncementController = exports.sendAnnouncementNowController = exports.createAnnouncementController = exports.publishLeaderboardToggleController = exports.getInternalLeaderboardController = exports.computeLeaderboardController = exports.aggregateScoresController = exports.downloadSubmissionController = exports.changeSubmissionStatusController = exports.getSubmissionDetailAdminController = exports.getSubmissionsPanelController = exports.autoBalanceAssignmentsController = exports.reassignTeamController = exports.assignTeamsToJudgesController = exports.getJudgeAssignmentsController = exports.verifyTeamAdminController = exports.updateTeamAdminController = exports.getTeamProfileAdminController = exports.getTeamsListController = exports.deleteJudgeController = exports.updateJudgeController = exports.getJudgesListController = exports.createJudgeController = void 0;
+exports.updateReportStatusController = exports.getReportsCountController = exports.getReportsController = exports.exportTeamsCSVController = exports.getAuditLogsController = exports.updatePlatformSettingsController = exports.getPlatformSettingsController = exports.getStateCollegeBreakdownController = exports.getAnalyticsDetailController = exports.getAnalyticsOverviewController = exports.getAnnouncementsListController = exports.scheduleAnnouncementController = exports.sendAnnouncementNowController = exports.createAnnouncementController = exports.publishLeaderboardToggleController = exports.getInternalLeaderboardController = exports.computeLeaderboardController = exports.aggregateScoresController = exports.downloadSubmissionController = exports.changeSubmissionStatusController = exports.getSubmissionDetailAdminController = exports.getSubmissionsPanelController = exports.autoBalanceAssignmentsController = exports.reassignTeamController = exports.assignTeamsToJudgesController = exports.getJudgeAssignmentsController = exports.verifyTeamAdminController = exports.updateTeamAdminController = exports.getTeamProfileAdminController = exports.getTeamsListController = exports.deleteJudgeController = exports.updateJudgeController = exports.getJudgesListController = exports.createJudgeController = void 0;
 const supabaseClient_1 = require("../../lib/supabaseClient");
 const admin_service_1 = require("../../services/admin/admin.service");
 // ------------------------------------------------------------------
 // POST /api/admin/judge (Create Judge Account)
 // ------------------------------------------------------------------
 const createJudgeController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const { email, firstName, lastName } = req.body;
         if (!email || !firstName || !lastName) {
@@ -24,9 +25,19 @@ const createJudgeController = (req, res) => __awaiter(void 0, void 0, void 0, fu
         // Pass active hackathon (if any) so the created judge is auto-assigned
         const hackathonId = req.hackathonId || null;
         const newJudge = yield (0, admin_service_1.createJudgeAccount)(email, firstName, lastName, hackathonId); // [cite: 46]
+        // Note: Judges are linked to hackathons through team assignments (JudgeAssignments table requires team_id)
+        // The judge will appear in hackathon-scoped lists after being assigned to at least one team
+        // Best-effort audit log for judge creation
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'CREATE_JUDGE', { judgeId: (newJudge === null || newJudge === void 0 ? void 0 : newJudge.id) || null, email }, hackathonId);
+        }
+        catch (e) {
+            console.warn('[createJudgeController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(201).json({
-            message: "Judge account created successfully. Admin should follow up with a password reset link.",
-            judge: newJudge
+            message: "Judge account created successfully. Assign judge to teams to make them visible in hackathon-scoped views.",
+            judge: newJudge,
+            note: "Judge will appear in this hackathon after team assignment"
         });
     }
     catch (error) {
@@ -69,6 +80,7 @@ exports.getJudgesListController = getJudgesListController;
 // PATCH /api/admin/judge/:judgeId (Update Judge Account)
 // ------------------------------------------------------------------
 const updateJudgeController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const judgeId = req.params.judgeId;
         const payload = req.body;
@@ -76,6 +88,13 @@ const updateJudgeController = (req, res) => __awaiter(void 0, void 0, void 0, fu
             return res.status(400).json({ message: "Judge ID is required for update." });
         }
         const updatedJudge = yield (0, admin_service_1.updateJudgeAccount)(judgeId, payload); // [cite: 49]
+        // Best-effort audit log for judge update
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'UPDATE_JUDGE', { judgeId, changes: payload }, req.hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[updateJudgeController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: "Judge account updated successfully.",
             judge: updatedJudge
@@ -91,7 +110,7 @@ exports.updateJudgeController = updateJudgeController;
 // DELETE /api/admin/judge/:judgeId (Delete/Deactivate Judge Account)
 // ------------------------------------------------------------------
 const deleteJudgeController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    var _a;
+    var _a, _b;
     try {
         const judgeId = req.params.judgeId;
         // Determine delete type: soft delete is preferred. Default to soft.
@@ -100,6 +119,13 @@ const deleteJudgeController = (req, res) => __awaiter(void 0, void 0, void 0, fu
             return res.status(400).json({ message: "Judge ID is required for deletion." });
         }
         const result = yield (0, admin_service_1.deleteJudgeAccount)(judgeId, type); // [cite: 54, 56]
+        // Best-effort audit log for judge deletion/deactivation
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_b = req.user) === null || _b === void 0 ? void 0 : _b.id) || null, 'DELETE_JUDGE', { judgeId, type }, req.hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[deleteJudgeController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json(result);
     }
     catch (error) {
@@ -204,6 +230,7 @@ exports.getTeamProfileAdminController = getTeamProfileAdminController;
 // PATCH /api/admin/team/:teamId (Admin Update Team Details)
 // ------------------------------------------------------------------
 const updateTeamAdminController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const teamId = req.params.teamId;
         const payload = req.body;
@@ -212,6 +239,11 @@ const updateTeamAdminController = (req, res) => __awaiter(void 0, void 0, void 0
         }
         const hackathonId = req.hackathonId;
         const updatedTeam = yield (0, admin_service_1.updateTeamAdmin)(teamId, payload, hackathonId);
+        // Log audit event (best-effort)
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'UPDATE_TEAM', { teamId, changes: payload }, hackathonId || null);
+        }
+        catch (e) { }
         return res.status(200).json({
             message: "Team details updated successfully by Admin.",
             team: updatedTeam
@@ -239,6 +271,11 @@ const verifyTeamAdminController = (req, res) => __awaiter(void 0, void 0, void 0
         }
         const hackathonId = req.hackathonId;
         const updatedTeam = yield (0, admin_service_1.verifyTeamAdmin)(teamId, action, adminId, hackathonId);
+        // Log audit event (best-effort)
+        try {
+            yield (0, admin_service_1.logAdminAudit)(adminId || null, 'VERIFY_TEAM', { teamId, action }, hackathonId || null);
+        }
+        catch (e) { }
         return res.status(200).json({
             message: `Team verification status successfully set to ${updatedTeam.verification_status}.`,
             team: updatedTeam
@@ -257,6 +294,7 @@ const getJudgeAssignmentsController = (req, res) => __awaiter(void 0, void 0, vo
     try {
         const hackathonId = req.hackathonId;
         const assignmentMatrix = yield (0, admin_service_1.getJudgeAssignments)(hackathonId);
+        // Note: read-only fetch — no audit log created here.
         return res.status(200).json({
             message: "Judge assignment matrix retrieved successfully.",
             assignmentMatrix: assignmentMatrix,
@@ -273,6 +311,7 @@ exports.getJudgeAssignmentsController = getJudgeAssignmentsController;
 // POST /api/admin/assignments/assign (Assign Teams to Judges)
 // ------------------------------------------------------------------
 const assignTeamsToJudgesController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const assignments = req.body.assignments; // Expected format: [{ judgeId, teamId }, ...]
         if (!assignments || !Array.isArray(assignments) || assignments.length === 0) {
@@ -285,6 +324,13 @@ const assignTeamsToJudgesController = (req, res) => __awaiter(void 0, void 0, vo
         }
         const hackathonId = req.hackathonId;
         const newAssignments = yield (0, admin_service_1.assignTeamsToJudges)(assignments, hackathonId);
+        // Audit log for assignments (best-effort)
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'ASSIGN_TEAMS', { created: newAssignments }, hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[assignTeamsToJudgesController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: `${newAssignments.length} new assignments created successfully.`,
             assignments: newAssignments
@@ -304,6 +350,7 @@ exports.assignTeamsToJudgesController = assignTeamsToJudgesController;
 // POST /api/admin/assignments/reassign (Reassign a Single Team)
 // ------------------------------------------------------------------
 const reassignTeamController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const { teamId, oldJudgeId, newJudgeId } = req.body;
         if (!teamId || !oldJudgeId || !newJudgeId) {
@@ -311,6 +358,13 @@ const reassignTeamController = (req, res) => __awaiter(void 0, void 0, void 0, f
         }
         const hackathonId = req.hackathonId;
         const result = yield (0, admin_service_1.reassignTeam)(teamId, oldJudgeId, newJudgeId, hackathonId);
+        // Audit log for reassign
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'REASSIGN_TEAM', { teamId, from: oldJudgeId, to: newJudgeId, assignment: result.newAssignment }, hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[reassignTeamController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: `Team ${teamId} successfully reassigned from Judge ${oldJudgeId} to Judge ${newJudgeId}.`,
             assignment: result.newAssignment
@@ -330,10 +384,18 @@ exports.reassignTeamController = reassignTeamController;
 // POST /api/admin/assignments/auto-balance (Algorithmic Rebalance)
 // ------------------------------------------------------------------
 const autoBalanceAssignmentsController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         // NOTE: This operation is often guarded by a confirmation modal in the UI
         const hackathonId = req.hackathonId;
         const result = yield (0, admin_service_1.autoBalanceAssignments)(hackathonId);
+        // Audit log for auto-balance operation
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'AUTO_BALANCE_ASSIGNMENTS', { result }, hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[autoBalanceAssignmentsController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json(result);
     }
     catch (error) {
@@ -396,14 +458,31 @@ exports.getSubmissionDetailAdminController = getSubmissionDetailAdminController;
 // PATCH /api/admin/submission/:submissionId/status (Change Status)
 // ------------------------------------------------------------------
 const changeSubmissionStatusController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const submissionId = req.params.submissionId;
         const { status: newStatus, adminNote } = req.body;
+        // Debug logging: show incoming payload for diagnosis
+        console.debug("Controller [changeSubmissionStatusController] received body:", req.body);
         if (!submissionId || !newStatus) {
             return res.status(400).json({ message: "Submission ID and new status are required." });
         }
         const hackathonId = req.hackathonId;
         const updatedSubmission = yield (0, admin_service_1.changeSubmissionStatus)(submissionId, newStatus, adminNote, hackathonId);
+        // Attempt to write an audit log (best-effort, do not block the response on failure)
+        try {
+            const teamObj = updatedSubmission && updatedSubmission.team ? (Array.isArray(updatedSubmission.team) ? updatedSubmission.team[0] : updatedSubmission.team) : null;
+            (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'CHANGE_SUBMISSION_STATUS', {
+                submissionId,
+                newStatus: updatedSubmission.status,
+                adminNote: adminNote || null,
+                teamId: teamObj ? teamObj.id : null,
+                title: updatedSubmission.title || null
+            }, hackathonId || null).catch((e) => console.warn('[changeSubmissionStatusController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e));
+        }
+        catch (e) {
+            console.warn('[changeSubmissionStatusController] unexpected audit log error:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: `Submission status updated to ${updatedSubmission.status}.`,
             submission: updatedSubmission
@@ -489,8 +568,17 @@ const getInternalLeaderboardController = (req, res) => __awaiter(void 0, void 0,
             teamName: req.query.teamName,
             category: req.query.category,
         };
+        // Parse optional isPublished query param: supports 'true'|'false' or omitted
+        let isPublishedFilter = undefined;
+        const isPublishedQ = req.query.isPublished;
+        if (typeof isPublishedQ === 'string') {
+            if (isPublishedQ === 'true')
+                isPublishedFilter = true;
+            else if (isPublishedQ === 'false')
+                isPublishedFilter = false;
+        }
         const hackathonId = req.hackathonId;
-        const result = yield (0, admin_service_1.getInternalLeaderboard)(page, limit, filters, false, hackathonId); // false for isPublishedFilter
+        const result = yield (0, admin_service_1.getInternalLeaderboard)(page, limit, filters, isPublishedFilter, hackathonId);
         return res.status(200).json({
             message: "Internal leaderboard retrieved successfully.",
             leaderboard: result
@@ -515,6 +603,13 @@ const publishLeaderboardToggleController = (req, res) => __awaiter(void 0, void 
         }
         const hackathonId = req.hackathonId;
         const result = yield (0, admin_service_1.publishLeaderboardToggle)(isPublished, adminId, hackathonId);
+        // Audit log for leaderboard publish toggle
+        try {
+            yield (0, admin_service_1.logAdminAudit)(adminId || null, 'PUBLISH_LEADERBOARD_TOGGLE', { isPublished }, hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[publishLeaderboardToggleController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: `Leaderboard status successfully set to ${isPublished ? 'PUBLISHED' : 'UNPUBLISHED'}.`,
             isPublished: result.isPublished
@@ -542,6 +637,13 @@ const createAnnouncementController = (req, res) => __awaiter(void 0, void 0, voi
             return res.status(400).json({ message: "Title and content are required." });
         }
         const announcement = yield (0, admin_service_1.createAnnouncement)(adminId, title, content, targetCriteria || {}, scheduledAt, hackathonId);
+        // Audit log for announcement creation
+        try {
+            yield (0, admin_service_1.logAdminAudit)(adminId || null, 'CREATE_ANNOUNCEMENT', { announcementId: (announcement === null || announcement === void 0 ? void 0 : announcement.id) || null, title }, hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[createAnnouncementController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(201).json({
             message: "Announcement created successfully.",
             announcement
@@ -557,12 +659,20 @@ exports.createAnnouncementController = createAnnouncementController;
 // POST /api/admin/announcements/send (Send Announcement Immediately)
 // ------------------------------------------------------------------
 const sendAnnouncementNowController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const { announcementId } = req.body;
         if (!announcementId) {
             return res.status(400).json({ message: "Announcement ID is required." });
         }
         const result = yield (0, admin_service_1.sendAnnouncementNow)(announcementId);
+        // Audit log for sending announcement now
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'SEND_ANNOUNCEMENT_NOW', { announcementId }, req.hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[sendAnnouncementNowController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json(result);
     }
     catch (error) {
@@ -576,12 +686,20 @@ exports.sendAnnouncementNowController = sendAnnouncementNowController;
 // POST /api/admin/announcements/schedule (Schedule Announcement)
 // ------------------------------------------------------------------
 const scheduleAnnouncementController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const { announcementId, scheduledAt } = req.body;
         if (!announcementId || !scheduledAt) {
             return res.status(400).json({ message: "Announcement ID and scheduled time are required." });
         }
         const result = yield (0, admin_service_1.scheduleAnnouncement)(announcementId, scheduledAt);
+        // Audit log for scheduling announcement
+        try {
+            yield (0, admin_service_1.logAdminAudit)(((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null, 'SCHEDULE_ANNOUNCEMENT', { announcementId, scheduledAt }, req.hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[scheduleAnnouncementController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: `Announcement successfully scheduled for ${scheduledAt}.`,
             announcement: result
@@ -696,6 +814,13 @@ const updatePlatformSettingsController = (req, res) => __awaiter(void 0, void 0,
             return res.status(400).json({ message: "No settings provided to update." });
         }
         const updated = yield (0, admin_service_1.updatePlatformSettings)(adminId, updates);
+        // Audit log for platform settings update (include hackathon if present)
+        try {
+            yield (0, admin_service_1.logAdminAudit)(adminId || null, 'UPDATE_PLATFORM_SETTINGS', { updates }, req.hackathonId || null);
+        }
+        catch (e) {
+            console.warn('[updatePlatformSettingsController] audit log failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+        }
         return res.status(200).json({
             message: "Settings updated successfully.",
             settings: updated
@@ -763,3 +888,106 @@ const exportTeamsCSVController = (req, res) => __awaiter(void 0, void 0, void 0,
     }
 });
 exports.exportTeamsCSVController = exportTeamsCSVController;
+// ------------------------------------------------------------------
+// REPORTS/FLAGS CONTROLLERS
+// ------------------------------------------------------------------
+// GET /api/admin/reports (List Reports/Flags)
+const getReportsController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 50;
+        const hackathonId = req.query.hackathon_id || req.hackathonId || null;
+        const status = req.query.status || null;
+        let query = supabaseClient_1.supabase
+            .from('reports')
+            .select('*', { count: 'exact' });
+        if (hackathonId) {
+            query = query.eq('hackathon_id', hackathonId);
+        }
+        if (status) {
+            query = query.eq('status', status);
+        }
+        const offset = (page - 1) * limit;
+        const { data, error, count } = yield query
+            .order('created_at', { ascending: false })
+            .range(offset, offset + limit - 1);
+        if (error)
+            throw error;
+        return res.status(200).json({
+            message: 'Reports retrieved successfully.',
+            reports: data || [],
+            pagination: {
+                totalItems: count || 0,
+                totalPages: Math.ceil((count || 0) / limit),
+                currentPage: page,
+                itemsPerPage: limit
+            }
+        });
+    }
+    catch (error) {
+        console.error('Controller Error [getReportsController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+});
+exports.getReportsController = getReportsController;
+// GET /api/admin/reports/count (Get Reports Count)
+const getReportsCountController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const hackathonId = req.query.hackathon_id || req.hackathonId || null;
+        let query = supabaseClient_1.supabase
+            .from('reports')
+            .select('*', { count: 'exact', head: true })
+            .eq('status', 'pending'); // Only count pending reports as "critical"
+        if (hackathonId) {
+            query = query.eq('hackathon_id', hackathonId);
+        }
+        const { count, error } = yield query;
+        if (error)
+            throw error;
+        return res.status(200).json({
+            message: 'Reports count retrieved successfully.',
+            count: count || 0
+        });
+    }
+    catch (error) {
+        console.error('Controller Error [getReportsCountController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+});
+exports.getReportsCountController = getReportsCountController;
+// PATCH /api/admin/reports/:reportId (Update Report Status)
+const updateReportStatusController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
+    try {
+        const { reportId } = req.params;
+        const { status, notes } = req.body;
+        if (!reportId) {
+            return res.status(400).json({ message: 'Report ID is required.' });
+        }
+        if (!status || !['pending', 'reviewed', 'resolved', 'dismissed'].includes(status)) {
+            return res.status(400).json({ message: 'Valid status is required (pending, reviewed, resolved, dismissed).' });
+        }
+        const { data, error } = yield supabaseClient_1.supabase
+            .from('reports')
+            .update({
+            status,
+            admin_notes: notes || null,
+            updated_at: new Date().toISOString(),
+            reviewed_by: ((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null
+        })
+            .eq('id', reportId)
+            .select()
+            .single();
+        if (error)
+            throw error;
+        return res.status(200).json({
+            message: 'Report status updated successfully.',
+            report: data
+        });
+    }
+    catch (error) {
+        console.error('Controller Error [updateReportStatusController]:', error.message);
+        return res.status(500).json({ message: 'Server Error', details: error.message });
+    }
+});
+exports.updateReportStatusController = updateReportStatusController;

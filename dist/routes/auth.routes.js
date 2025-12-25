@@ -14,6 +14,7 @@ router.post("/verify-email", auth_controller_1.verifyEmail);
 // Protected routes (Token required)
 router.post("/logout", auth_controller_1.logout);
 router.get("/me", authMiddleware_1.verifyAuthToken, auth_controller_1.me);
+router.get("/user/:id", authMiddleware_1.verifyAuthToken, auth_controller_1.getUserById);
 // Password Reset routes
 router.post("/forgot-password", resetPassword_controller_1.sendResetLink);
 router.post("/reset-password", resetPassword_controller_1.resetPassword);

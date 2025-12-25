@@ -28,18 +28,44 @@ const getNotificationsController = (req, res) => __awaiter(void 0, void 0, void 
         // with the public content fetched above.
         // Fetch read statuses for the announcements we fetched above
         const announcementIds = rawNotifications.map((n) => n.id).filter(Boolean);
+        // Also attempt to map Announcements -> Notifications by title+created_at so
+        // UserNotifications entries that reference Notifications.id are found.
+        const notificationIdsFromNotificationsTable = [];
+        try {
+            const titles = rawNotifications.map((n) => n.title).filter(Boolean);
+            if (titles.length > 0) {
+                const { data: notifRows } = yield supabaseClient_1.supabase
+                    .from('Notifications')
+                    .select('id, title, created_at')
+                    .in('title', titles);
+                (notifRows || []).forEach((r) => {
+                    // match by title + created_at to reduce collisions
+                    const match = rawNotifications.find((a) => a.title === r.title && new Date(a.created_at).toISOString() === new Date(r.created_at).toISOString());
+                    if (match && r.id)
+                        notificationIdsFromNotificationsTable.push(r.id);
+                });
+            }
+        }
+        catch (e) {
+            console.warn('[Notifications] failed to map Announcements -> Notifications:', e);
+        }
+        const combinedNotificationIds = Array.from(new Set([...announcementIds, ...notificationIdsFromNotificationsTable]));
         let readStatuses = [];
-        if (announcementIds.length > 0) {
+        if (combinedNotificationIds.length > 0) {
             const { data } = yield supabaseClient_1.supabase
                 .from("UserNotifications")
                 .select("notification_id, is_read")
                 .eq("user_id", userId)
-                .in("notification_id", announcementIds);
+                .in("notification_id", combinedNotificationIds);
             readStatuses = data || [];
         }
         const readStatusMap = new Map(readStatuses === null || readStatuses === void 0 ? void 0 : readStatuses.map((r) => [r.notification_id, r.is_read]));
         // 3. Merge read status into the final response
         const notifications = rawNotifications.map((notification) => (Object.assign(Object.assign({}, notification), { is_read: readStatusMap.get(notification.id) || false })));
+        // Disable caching for notifications responses to ensure clients see fresh inserts
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.set('Pragma', 'no-cache');
+        res.set('Expires', '0');
         return res.status(200).json({
             message: "Notifications retrieved.",
             notifications,

@@ -44,8 +44,22 @@ class FileService {
                 upsert: upsert,
             });
             if (error) {
-                logger_1.default.error("[directUpload] upload error=", error);
-                throw new Error(`Upload failed: ${error.message}`);
+                // Log full error object for diagnosis (status, statusCode, message, details)
+                logger_1.default.error("[directUpload] upload error=", {
+                    message: error.message,
+                    status: error.status,
+                    statusCode: error.statusCode || error.code || null,
+                    details: error.details || null,
+                    hint: error.hint || null,
+                    // include raw error object in debug builds only
+                    raw: process.env.NODE_ENV === 'development' ? error : undefined,
+                });
+                // Provide a richer error for callers to inspect
+                const errMsg = error.message || 'Unknown storage upload error';
+                const err = new Error(`Upload failed: ${errMsg}`);
+                // attach original error for further handling
+                err.storageError = error;
+                throw err;
             }
             // 3) get public URL
             const { data: urlData } = supabaseClient_1.supabase.storage.from(bucket).getPublicUrl(key);

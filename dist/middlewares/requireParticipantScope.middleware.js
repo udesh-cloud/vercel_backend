@@ -26,22 +26,25 @@ const requireParticipantScope = (req, res, next) => __awaiter(void 0, void 0, vo
         if (!hackathonId) {
             return res.status(400).json({ message: 'Missing required parameter: hackathonId. Provide as query param, request body, or x-hackathon-id header.' });
         }
-        // Look for a TeamMembers row for this user where the related Team has the hackathon_id
+        // Look for TeamMembers rows for this user and find one that belongs to the requested hackathon.
         const { data, error } = yield supabaseClient_1.supabase
             .from('TeamMembers')
             .select('team_id, team:Teams (hackathon_id)')
-            .eq('user_id', userId)
-            .maybeSingle();
+            .eq('user_id', userId);
         if (error) {
             console.error('requireParticipantScope DB error:', error.message || error);
             return res.status(500).json({ message: 'Server error' });
         }
-        // `team` can be returned as an array or an object depending on the query; normalize it to an object
-        const teamObj = Array.isArray(data.team) ? data.team[0] : data.team;
-        if (!data || !teamObj || teamObj.hackathon_id !== hackathonId) {
+        // `data` is an array of membership objects. Find a membership whose joined Team has the requested hackathonId.
+        const memberships = Array.isArray(data) ? data : [];
+        const match = memberships.find(m => {
+            const team = Array.isArray(m.team) ? m.team[0] : m.team;
+            return team && String(team.hackathon_id) === String(hackathonId);
+        });
+        if (!match) {
             return res.status(403).json({ message: 'Forbidden. You are not registered for this hackathon.' });
         }
-        req.teamId = data.team_id;
+        req.teamId = match.team_id;
         req.hackathonId = hackathonId;
         return next();
     }

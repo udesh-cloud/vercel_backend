@@ -59,6 +59,7 @@ const dashboard_routes_1 = __importDefault(require("./routes/participant/dashboa
 const judge_routes_1 = __importDefault(require("./routes/judge/judge.routes"));
 const admin_routes_1 = __importDefault(require("./routes/admin/admin.routes"));
 const public_routes_1 = __importDefault(require("./routes/public.routes"));
+const uploads_routes_1 = __importDefault(require("./routes/uploads.routes"));
 // Scheduler will be loaded dynamically at runtime to avoid static import/type issues
 const hackathon_routes_1 = __importDefault(require("./routes/admin/hackathon.routes"));
 // Initialize environment variables from .env
@@ -66,7 +67,13 @@ dotenv_1.default.config();
 const app = (0, express_1.default)();
 const PORT = process.env.PORT || 4000;
 // Middleware Setup
-app.use((0, helmet_1.default)());
+// Configure Helmet to avoid overly-restrictive defaults for static asset embedding during local development
+app.use((0, helmet_1.default)({
+    // Disable the default contentSecurityPolicy here (we set more specific rules in production configs)
+    contentSecurityPolicy: false,
+    // Allow cross-origin resource embedding for uploads (so images served from this server can be used by the frontend)
+    crossOriginResourcePolicy: { policy: 'cross-origin' }
+}));
 app.use((0, cors_1.default)({
     origin: process.env.FRONTEND_URL,
     credentials: true, // Allow cookies to be sent
@@ -95,6 +102,19 @@ app.use('/api/judge', judge_routes_1.default);
 // Admin Routes**
 app.use('/api/admin', admin_routes_1.default);
 app.use('/api/public', public_routes_1.default);
+// Serve uploaded static files
+const path_1 = __importDefault(require("path"));
+// Serve uploaded static files and set permissive headers for cross-origin embedding
+app.use('/uploads', express_1.default.static(path_1.default.join(process.cwd(), 'uploads'), {
+    setHeaders: (res) => {
+        // Allow the frontend to embed/consume these images from a different origin during development
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        // Mirror CORS for static assets as an extra precaution
+        res.setHeader('Access-Control-Allow-Origin', process.env.FRONTEND_URL || '*');
+    }
+}));
+// Uploads API
+app.use('/api/uploads', uploads_routes_1.default);
 // Hackathon Management Routes
 app.use('/api/admin/hackathons', hackathon_routes_1.default);
 // Start Server
@@ -106,11 +126,15 @@ app.listen(PORT, () => {
         try {
             const mod = yield Promise.resolve().then(() => __importStar(require('./services/admin/admin.service')));
             if (mod && typeof mod.startAnnouncementScheduler === 'function') {
-                mod.startAnnouncementScheduler();
+                yield mod.startAnnouncementScheduler();
+            }
+            // Start the email queue worker to process queued emails
+            if (mod && typeof mod.startEmailQueueWorker === 'function') {
+                yield mod.startEmailQueueWorker();
             }
         }
         catch (e) {
-            console.warn('Announcement scheduler not started:', (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : String(e));
+            console.error('Failed to start announcement scheduler:', (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : String(e));
         }
     }))();
 });

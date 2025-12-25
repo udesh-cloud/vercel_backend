@@ -63,7 +63,8 @@ exports.createSubmission = createSubmission;
 // 2. GET SUBMISSION BY ID
 // Retrieves a submission by its ID. Used by participants (to view) and judges/admins.
 const getSubmissionById = (submissionId, hackathonId) => __awaiter(void 0, void 0, void 0, function* () {
-    const { data: submission, error } = yield supabaseClient_1.supabase
+    var _a;
+    let query = supabaseClient_1.supabase
         .from("Submissions")
         .select(`
             *,
@@ -71,18 +72,48 @@ const getSubmissionById = (submissionId, hackathonId) => __awaiter(void 0, void 
                 id, name, leader_id,
                 members:TeamMembers (
                     user:Users (
-                        id, email, role,
-                        Profiles (first_name, last_name)
+                        id, email, role, is_verified
                     )
                 )
             )
         `)
-        .eq("id", submissionId)
-        .eq("hackathon_id", hackathonId)
-        .maybeSingle();
+        .eq("id", submissionId);
+    if (hackathonId) {
+        query = query.eq("hackathon_id", hackathonId);
+    }
+    let { data: submission, error } = yield query.maybeSingle();
     if (error) {
         console.error("Service Error [getSubmissionById]:", error.message);
         throw new Error("Failed to retrieve submission details.");
+    }
+    // Attach profiles for team members if present
+    try {
+        const members = ((_a = submission === null || submission === void 0 ? void 0 : submission.team) === null || _a === void 0 ? void 0 : _a.members) || [];
+        const userIds = [];
+        members.forEach((m) => {
+            const u = m.user || m;
+            if (u && u.id)
+                userIds.push(u.id);
+        });
+        if (userIds.length > 0) {
+            const { data: profilesData, error: profilesErr } = yield supabaseClient_1.supabase
+                .from('Profiles')
+                .select('user_id, first_name, last_name')
+                .in('user_id', userIds);
+            const profilesByUser = {};
+            if (!profilesErr && profilesData) {
+                profilesData.forEach((p) => { profilesByUser[String(p.user_id)] = p; });
+            }
+            submission.team.members = members.map((m) => {
+                const u = m.user || m;
+                const profile = u && u.id ? (profilesByUser[String(u.id)] || null) : null;
+                return { user: Object.assign(Object.assign({}, u), { profile }) };
+            });
+        }
+    }
+    catch (e) {
+        // Non-fatal: if profiles fetch fails, just return submission without profiles
+        console.error('Warning: could not attach member profiles for submission:', e.message || e);
     }
     return submission;
 });

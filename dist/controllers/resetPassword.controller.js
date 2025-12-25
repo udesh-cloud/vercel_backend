@@ -44,12 +44,18 @@ const sendResetLink = (req, res) => __awaiter(void 0, void 0, void 0, function* 
         yield redisClient_1.default.set(`reset_token:${token}`, user.id, 'EX', TOKEN_EXPIRY_SECONDS);
         // C. Send Reset Email
         const resetLink = `${process.env.FRONTEND_URL}/auth/reset-password?token=${token}`;
-        yield (0, email_1.sendEmail)({
+        // Use the templated email with a centered button and "click here" footer link
+        yield (0, email_1.sendTemplateEmail)({
             to: user.email,
             subject: "HackOnX Password Reset Request",
-            html: `<p>You requested a password reset for your HackOnX account.</p>
-             <p>Click the link below to set a new password. This link will expire in 15 minutes:</p>
-             <a href="${resetLink}">${resetLink}</a>`,
+            title: 'Reset your HackOnX password',
+            preheader: 'Set a new password for your account (expires in 15 minutes)',
+            bodyHtml: `<p>You requested a password reset for your HackOnX account.</p>
+                 <p>Click the button below to set a new password. This link will expire in 15 minutes.</p>`,
+            buttonText: 'Reset Password',
+            buttonUrl: resetLink,
+            footerHtml: `If the button doesn't work, <a href="${resetLink}">click here</a> to reset your password.`,
+            textFallback: `Open ${resetLink} to reset your password. This link expires in 15 minutes.`,
         });
         return res.status(200).json({ message: "If an account exists, a password reset link has been sent to your email." });
     }

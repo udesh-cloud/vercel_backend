@@ -13,7 +13,7 @@ exports.deleteHackathonController = exports.updateHackathonController = exports.
 const supabaseClient_1 = require("../../lib/supabaseClient");
 // 1. Create a New Hackathon
 const createHackathonController = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    var _a;
+    var _a, _b, _c, _d, _e;
     try {
         const adminId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id; // Auth middleware populates this
         const { name, submission_deadline, max_team_size, event_info_json } = req.body;
@@ -46,9 +46,42 @@ const createHackathonController = (req, res) => __awaiter(void 0, void 0, void 0
         });
         if (error)
             throw error;
+        // If frontend provided a banner URL or filter metadata, persist it on the created hackathon record
+        const bannerUrl = (_b = req.body) === null || _b === void 0 ? void 0 : _b.banner;
+        const cities = (_c = req.body) === null || _c === void 0 ? void 0 : _c.cities;
+        const modes = (_d = req.body) === null || _d === void 0 ? void 0 : _d.modes;
+        const themes = (_e = req.body) === null || _e === void 0 ? void 0 : _e.themes;
+        let finalHackathon = data;
+        if ((bannerUrl || cities || modes || themes) && data && data.id) {
+            try {
+                const updatePayload = { updated_at: new Date().toISOString() };
+                if (bannerUrl)
+                    updatePayload.banner = bannerUrl;
+                // Accept arrays or comma-separated strings from frontend
+                if (cities !== undefined)
+                    updatePayload.cities = Array.isArray(cities) ? cities : (typeof cities === 'string' ? cities.split(',').map((s) => s.trim()).filter(Boolean) : null);
+                if (modes !== undefined)
+                    updatePayload.modes = Array.isArray(modes) ? modes : (typeof modes === 'string' ? modes.split(',').map((s) => s.trim()).filter(Boolean) : null);
+                if (themes !== undefined)
+                    updatePayload.themes = Array.isArray(themes) ? themes : (typeof themes === 'string' ? themes.split(',').map((s) => s.trim()).filter(Boolean) : null);
+                const { data: updated, error: upErr } = yield supabaseClient_1.supabase
+                    .from('Hackathons')
+                    .update(updatePayload)
+                    .eq('id', data.id)
+                    .select()
+                    .single();
+                if (upErr)
+                    console.warn('Failed to persist banner after RPC:', upErr.message || upErr);
+                else
+                    finalHackathon = updated;
+            }
+            catch (e) {
+                console.warn('Banner update failed:', (e === null || e === void 0 ? void 0 : e.message) || e);
+            }
+        }
         return res.status(201).json({
             message: "Hackathon created successfully!",
-            hackathon: data
+            hackathon: finalHackathon
         });
     }
     catch (error) {
@@ -68,7 +101,7 @@ const getMyHackathonsController = (req, res) => __awaiter(void 0, void 0, void 0
             .from('HackathonAdmins')
             .select(`
         hackathon:Hackathons (
-          id, name, status, submission_deadline, max_team_size, created_at
+          id, name, status, submission_deadline, max_team_size, created_at, banner
         )
       `)
             .eq('admin_id', adminId);
@@ -100,6 +133,16 @@ const updateHackathonController = (req, res) => __awaiter(void 0, void 0, void 0
         if (updatePayload.slug) {
             delete updatePayload.slug;
         }
+        // Accept comma-joined strings for cities/modes/themes from frontend (convert to arrays)
+        if (updatePayload.cities && typeof updatePayload.cities === 'string') {
+            updatePayload.cities = updatePayload.cities.split(',').map((s) => s.trim()).filter(Boolean);
+        }
+        if (updatePayload.modes && typeof updatePayload.modes === 'string') {
+            updatePayload.modes = updatePayload.modes.split(',').map((s) => s.trim()).filter(Boolean);
+        }
+        if (updatePayload.themes && typeof updatePayload.themes === 'string') {
+            updatePayload.themes = updatePayload.themes.split(',').map((s) => s.trim()).filter(Boolean);
+        }
         // If the frontend provided partial `event_info_json`, merge it with existing JSON
         if (updatePayload.event_info_json && typeof updatePayload.event_info_json === 'object') {
             // fetch current JSON to avoid overwriting unrelated keys
@@ -117,7 +160,6 @@ const updateHackathonController = (req, res) => __awaiter(void 0, void 0, void 0
                 updatePayload.event_info_json = Object.assign(Object.assign({}, existing), updatePayload.event_info_json);
             }
         }
-
         // Perform the update (now with merged event_info_json if applicable)
         const { data, error } = yield supabaseClient_1.supabase
             .from('Hackathons')
