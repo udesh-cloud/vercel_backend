@@ -43,7 +43,9 @@ declare module 'express' {
       (err?: any): void;
     }
 
-    type RequestHandler = (req: Request, res: Response, next?: NextFunction) => any;
+    // Use a permissive handler signature so user-defined route handlers
+    // (including `AuthenticatedRequest` variants) are accepted during compile.
+    type RequestHandler = (...args: any[]) => any;
 
     interface Application {
       listen(port?: number | string, callback?: () => void): any;
