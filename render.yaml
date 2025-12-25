@@ -4,6 +4,7 @@ services:
     env: node
     branch: main
     plan: free
-    buildCommand: "npm install && npm run build"
+    # Ensure devDependencies (type declarations) are installed so tsc can build
+    buildCommand: "npm install --include=dev && npm run build"
     startCommand: "node dist/index.js"
     envVars: []
