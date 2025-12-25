@@ -86,20 +86,6 @@ app.use('/api/admin/hackathons', hackathonRoutes);
 
 // Start Server
 app.listen(PORT, () => {
-    console.log(`⚡️ [server]: Server is running at http://localhost:${PORT}`);
-    console.log(`Frontend URL for CORS: ${process.env.FRONTEND_URL}`);
-    (async () => {
-        try {
-            const mod: any = await import('./services/admin/admin.service');
-            if (mod && typeof mod.startAnnouncementScheduler === 'function') {
-                await mod.startAnnouncementScheduler();
-            }
-            // Start the email queue worker to process queued emails
-            if (mod && typeof mod.startEmailQueueWorker === 'function') {
-                await mod.startEmailQueueWorker();
-            }
-        } catch (e: any) {
-            console.error('Failed to start announcement scheduler:', e?.message ?? String(e));
-        }
-    })();
+  console.log(`Server running on port ${PORT}`);
+  console.log(`Frontend URL for CORS: ${process.env.FRONTEND_URL}`);
 });
