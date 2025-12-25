@@ -17,7 +17,7 @@ declare module 'express' {
       body?: any;
       params?: any;
       query?: any;
-      url?: string;
+      url: string;
       headers?: any;
       cookies?: any;
       user?: any;
@@ -159,9 +159,22 @@ declare namespace Express {
       destination?: string;
       filename?: string;
       path?: string;
-      buffer?: Buffer;
+      buffer: Buffer;
     }
   }
+}
+
+// Provide named exports for `Request`/`Response` so files using
+// `import { Request, Response } from 'express'` compile.
+declare module 'express' {
+  import * as core from 'express-serve-static-core';
+  export type Request = core.Request;
+  export type Response = core.Response;
+  export type NextFunction = core.NextFunction;
+  export type Router = core.Router;
+  export type Application = core.Application;
+  const express: any;
+  export default express;
 }
 
 declare module 'nodemailer' {
