@@ -24,7 +24,7 @@ export const getAssignedTeams = async (
             id,
             hackathon_id,
             hackathon:Hackathons (
-                id, name
+                id, name, submission_deadline
             ),
             team:Teams (
                 id, name, leader_id, verification_status, project_category,
@@ -74,6 +74,10 @@ export const getAssignedTeams = async (
             submissionId: submission?.id || null,
             submissionStatus: submission?.status || 'no_submission',
             submittedAt: submission?.submitted_at || null,
+
+             // Hackathon-level submission deadline (if available)
+            submissionDeadline: assignment.hackathon?.submission_deadline || null,
+
             
             // Judge's Evaluation Status (and possible score)
             evaluationId: evaluation?.id || null,
@@ -110,8 +114,8 @@ export const getAssignedTeams = async (
  * Fetches aggregated data for the Judge Dashboard.
  */
 export const getJudgeDashboardSummary = async (judgeId: string, hackathonId?: string): Promise<any> => {
-    // 1. Get all assignments for the judge
-    const { teams: assignments } = await getAssignedTeams(judgeId, 1, 10, hackathonId);
+        // 1. Get all assignments for the judge (fetch many so dashboard has a full picture)
+    const { teams: assignments } = await getAssignedTeams(judgeId, 1, 100, hackathonId);
 
     const userRole = 'judge';
 
@@ -154,17 +158,73 @@ export const getJudgeDashboardSummary = async (judgeId: string, hackathonId?: st
 
     // Final Calculation: Pending is Total - Completed
     const actualPendingCount = totalAssigned - completedCount;
+
     
+    // Build evaluation timeline for the last 7 days
+    const DAYS = 7;
+    const now = new Date();
+    const dayBuckets: Record<string, number> = {};
+    for (let i = 0; i < DAYS; i++) {
+        const d = new Date(now.getTime() - (DAYS - 1 - i) * 24 * 60 * 60 * 1000);
+        const key = d.toISOString().slice(0, 10);
+        dayBuckets[key] = 0;
+    }
+
+    (assignments || []).forEach((a: any) => {
+        if (a.evaluationStatus === 'submitted' && a.evaluationSubmittedAt) {
+            const dayKey = new Date(a.evaluationSubmittedAt).toISOString().slice(0, 10);
+            if (dayBuckets[dayKey] !== undefined) dayBuckets[dayKey]++;
+        }
+    });
+
+    const timeline = Object.keys(dayBuckets).map((k) => ({ day: k, completed: dayBuckets[k] }));
+
+    // Determine nearest upcoming submission deadline among assigned hackathons
+    let nextDeadlineTime: string | null = null;
+    let nextDeadlineEvent: string | null = null;
+    const upcoming = (assignments || [])
+        .map((a: any) => ({
+            hackathonId: a.hackathonId,
+            hackathonName: a.hackathonName,
+            submissionDeadline: a.submissionDeadline || a.hackathonSubmissionDeadline || null
+        }))
+        .filter((x: any) => x.submissionDeadline)
+        .map((x: any) => ({ ...x, ts: new Date(x.submissionDeadline).getTime() }))
+        .filter((x: any) => !isNaN(x.ts) && x.ts > Date.now())
+        .sort((a: any, b: any) => a.ts - b.ts);
+
+    if (upcoming.length > 0) {
+        nextDeadlineTime = new Date(upcoming[0].submissionDeadline).toISOString();
+        nextDeadlineEvent = upcoming[0].hackathonName || 'Hackathon';
+    }
+
     // Fetch score distribution for bias check
     const scoreDistribution = await getJudgeScoreDistribution(judgeId, hackathonId);
+
+    // Also fetch judge reports for dashboard flags (non-fatal)
+    let reports: any[] = [];
+    try {
+        reports = await getJudgeReports(judgeId, hackathonId);
+    } catch (e) {
+        // ignore - not critical for dashboard
+    }
 
     return {
         totalAssigned,
         readyForEvaluationCount,
         completedCount,
-        pendingCount: actualPendingCount, 
+        pendingCount: actualPendingCount,
         announcementsSummary,
         scoreDistribution,
+        evaluationProgress: {
+            completed: completedCount,
+            pending: actualPendingCount,
+            timeline
+        },
+        nextDeadlineTime,
+        nextDeadlineEvent
+        ,
+        reports
     };
 };
 
@@ -577,46 +637,80 @@ export const getMyReviews = async (judgeId: string, hackathonId?: string): Promi
  * Get reports/flags that this judge has submitted
  */
 export const getJudgeReports = async (judgeId: string, hackathonId?: string): Promise<any[]> => {
-    let query: any = supabase
-        .from('Reports')
-        .select(`
-            id,
-            subject,
-            message,
-            status,
-            created_at,
-            submission:Submissions (
-                id,
-                title,
-                team:Teams (
-                    id,
-                    name
-                )
-            )
-        `)
+        // First, fetch raw reports (avoid relying on DB relationship names)
+    const { data: reportsData, error: reportsErr } = await supabase
+        .from('reports')
+        .select('id, subject, message, status, created_at, submission_id, team_id, hackathon_id, reporter_id')
+
         .eq('reporter_id', judgeId)
         .order('created_at', { ascending: false });
     
-    if (hackathonId) query = query.eq('hackathon_id', hackathonId);
-    
-    const { data, error } = await query;
-    
-    if (error) {
-        console.error('Service Error [getJudgeReports]:', error.message);
+    if (reportsErr) {
+        console.error('Service Error [getJudgeReports - fetch reports]:', reportsErr.message);
         throw new Error('Failed to retrieve judge reports.');
     }
-    
-    return (data || []).map((report: any) => ({
-        id: report.id,
-        subject: report.subject,
-        message: report.message,
-        status: report.status,
-        createdAt: report.created_at,
-        submissionId: report.submission?.id,
-        submissionTitle: report.submission?.title,
-        teamId: report.submission?.team?.id,
-        teamName: report.submission?.team?.name
-    }));
+
+    const reports = reportsData || [];
+
+    // Optional hackathon filter (if provided) - filter locally to avoid additional complicated joins
+    const filteredReports = hackathonId ? reports.filter((r: any) => String(r.hackathon_id) === String(hackathonId)) : reports;
+
+    // Collect submission and team ids to fetch related metadata
+    const submissionIds = Array.from(new Set(filteredReports.map((r: any) => r.submission_id).filter(Boolean)));
+    const teamIdsFromReports = Array.from(new Set(filteredReports.map((r: any) => r.team_id).filter(Boolean)));
+
+    // Fetch submissions in bulk
+    let submissionsById: Record<string, any> = {};
+    if (submissionIds.length > 0) {
+        const { data: subsData, error: subsErr } = await supabase
+            .from('Submissions')
+            .select('id, title, team_id')
+            .in('id', submissionIds);
+
+        if (subsErr) {
+            console.error('Service Error [getJudgeReports - fetch submissions]:', subsErr.message);
+            // Non-fatal: continue without submission metadata
+        } else {
+            (subsData || []).forEach((s: any) => { submissionsById[String(s.id)] = s; });
+        }
+    }
+
+    // Gather team ids from submissions as well
+    const teamIdsFromSubmissions = Object.values(submissionsById).map((s: any) => s.team_id).filter(Boolean);
+    const teamIds = Array.from(new Set([...teamIdsFromReports, ...teamIdsFromSubmissions]));
+
+    // Fetch teams in bulk
+    let teamsById: Record<string, any> = {};
+    if (teamIds.length > 0) {
+        const { data: teamsData, error: teamsErr } = await supabase
+            .from('Teams')
+            .select('id, name')
+            .in('id', teamIds);
+
+        if (teamsErr) {
+            console.error('Service Error [getJudgeReports - fetch teams]:', teamsErr.message);
+        } else {
+            (teamsData || []).forEach((t: any) => { teamsById[String(t.id)] = t; });
+        }
+    }
+
+    // Compose final results
+    return filteredReports.map((report: any) => {
+        const sub = report.submission_id ? submissionsById[String(report.submission_id)] : null;
+        const team = report.team_id ? teamsById[String(report.team_id)] : (sub ? teamsById[String(sub.team_id)] : null);
+
+        return {
+            id: report.id,
+            subject: report.subject,
+            message: report.message,
+            status: report.status,
+            createdAt: report.created_at,
+            submissionId: sub?.id || null,
+            submissionTitle: sub?.title || null,
+            teamId: team?.id || null,
+            teamName: team?.name || null
+        };
+    });
 };
 
 /**

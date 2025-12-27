@@ -1,3 +1,4 @@
+
 import { Router } from "express";
 import { getAssignedTeamsController, 
         getJudgeDashboardController, 
@@ -39,11 +40,8 @@ router.post('/invitations/:id/reject', rejectInvitationController);
 // Order middlewares so optionalHackathonId runs before scope check, and use requireJudgeScopeIfPresent
 router.get("/assignments", optionalHackathonId, requireJudgeScopeIfPresent, getAssignedTeamsController);
 
-// The remaining judge routes expect a selected hackathon (in header/localStorage)
-router.use(requireHackathonId);
-
-// 2. GET /api/judge/dashboard (Judge Dashboard)
-router.get("/dashboard", getJudgeDashboardController);
+// Dashboard should be accessible without an explicit hackathon selection
+router.get("/dashboard", optionalHackathonId, getJudgeDashboardController);
 
 // 2a. GET /api/judge/notifications (Judge Notifications)
 router.get("/notifications", async (req: any, res: any) => {
@@ -81,7 +79,7 @@ router.patch("/evaluation/:teamId/update", requireJudgeScope, validateScoreRange
 router.get("/my-reviews", requireJudgeScope, getMyReviewsController);
 
 // 10. GET /api/judge/my-reports (List Reports/Flags Submitted by Judge)
-router.get("/my-reports", async (req: any, res: any) => {
+router.get("/my-reports", optionalHackathonId, async (req: any, res: any) => {
     const judgeId = req.user?.id;
     const hackathonId = req.hackathonId;
     if (!judgeId) return res.status(401).json({ message: 'Unauthorized' });

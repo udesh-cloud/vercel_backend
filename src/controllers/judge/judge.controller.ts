@@ -58,10 +58,16 @@ export const getJudgeDashboardController = async (req: AuthenticatedRequest, res
             dashboard: {
                 assignedTeamsCount: summary.totalAssigned,
                 evaluationProgress: {
-                    completed: summary.completedCount,
-                    pending: summary.pendingCount,
-                    readyForEvaluation: summary.readyForEvaluationCount
+                     completed: summary.evaluationProgress?.completed ?? summary.completedCount,
+                    pending: summary.evaluationProgress?.pending ?? summary.pendingCount,
+                    readyForEvaluation: summary.readyForEvaluationCount ?? summary.evaluationProgress?.readyForEvaluation
                 },
+                scoreDistribution: summary.scoreDistribution || [],
+                timeline: summary.evaluationProgress?.timeline || summary.evaluationProgress?.timeline || [],
+                nextDeadlineTime: summary.nextDeadlineTime || null,
+                nextDeadlineEvent: summary.nextDeadlineEvent || null,
+                reports: summary.reports || [],
+                announcementsSummary: summary.announcementsSummary || null
                 // announcementsSummary: summary.announcementsSummary // Uncomment when Notification service is linked
             }
         });
