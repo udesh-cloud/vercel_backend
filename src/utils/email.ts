@@ -4,10 +4,10 @@ import dotenv from "dotenv";
 dotenv.config();
 
 // Configure the transporter using SMTP variables from process.env
-const transporter = nodemailer.createTransport({
+let transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST!,
   port: Number(process.env.SMTP_PORT) || 587,
-  secure: false, // use true for port 465; port 587 will use STARTTLS
+  secure: (Number(process.env.SMTP_PORT) === 465), // use true for port 465
   auth: {
     user: process.env.SMTP_USER!,
     pass: process.env.SMTP_PASS!,
@@ -18,13 +18,39 @@ const transporter = nodemailer.createTransport({
   socketTimeout: 10000,
 });
 
-// Verify transporter at startup and log detailed errors to aid debugging
+// Verify transporter at startup and attempt a secure (465) fallback if the standard port times out
 transporter.verify()
   .then(() => {
     console.log('SMTP transporter verified: ready to send messages');
   })
-  .catch((err: any) => {
+  .catch(async (err: any) => {
     console.error('SMTP transporter verification failed:', err);
+
+    // If initial attempt failed and we're not already using port 465, try secure TLS on 465 as a fallback.
+    const configuredPort = Number(process.env.SMTP_PORT) || 587;
+    if (configuredPort !== 465) {
+      try {
+        const fallback = nodemailer.createTransport({
+          host: process.env.SMTP_HOST!,
+          port: 465,
+          secure: true,
+          auth: {
+            user: process.env.SMTP_USER!,
+            pass: process.env.SMTP_PASS!,
+          },
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 10000,
+        });
+
+        await fallback.verify();
+        // Replace the transporter with the working secure fallback
+        transporter = fallback;
+        console.log('SMTP fallback succeeded: using secure port 465');
+      } catch (fallbackErr: any) {
+        console.error('SMTP fallback (465) also failed:', fallbackErr);
+      }
+    }
   });
 
 interface SendEmailOptions {
