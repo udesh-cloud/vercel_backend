@@ -110,17 +110,22 @@ export const signup = async (req: Request, res: Response): Promise<any> => {
     const bodyHtml = `<p>Welcome to HackOnX! Click the button below to verify your email and start your team registration.</p>`;
 
     // Use templated email helper which centers a prominent button. The raw token is not exposed in the visible text.
-    await sendTemplateEmail({
-      to: user.email,
-      subject: "Verify your HackOnX Account",
-      title: 'Verify your HackOnX Account',
-      preheader: 'Click the button to verify your email',
-      bodyHtml,
-      buttonText: 'Verify Email',
-      buttonUrl: verificationLink,
-      footerHtml: `If the button doesn't work, <a href="${verificationLink}">click here</a> to verify your account.`,
-      textFallback: `If the button doesn't work, open this link in your browser: ${verificationLink}`,
-    });
+    // Make email sending non-fatal: if it fails (SMTP/network), log the error but still return 201
+    try {
+      await sendTemplateEmail({
+        to: user.email,
+        subject: "Verify your HackOnX Account",
+        title: 'Verify your HackOnX Account',
+        preheader: 'Click the button to verify your email',
+        bodyHtml,
+        buttonText: 'Verify Email',
+        buttonUrl: verificationLink,
+        footerHtml: `If the button doesn't work, <a href="${verificationLink}">click here</a> to verify your account.`,
+        textFallback: `If the button doesn't work, open this link in your browser: ${verificationLink}`,
+      });
+    } catch (emailErr: any) {
+      console.error('Email sending failed (non-fatal):', emailErr && emailErr.message ? emailErr.message : emailErr);
+    }
 
     return res.status(201).json({
       message: "Success! User created. Please check your email to verify your account."
