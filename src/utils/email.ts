@@ -3,16 +3,29 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-// Configure the transporter using SMTP variables from .env
+// Configure the transporter using SMTP variables from process.env
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST!,
-  port: Number(process.env.SMTP_PORT),
-  secure: false, // use true for port 465
+  port: Number(process.env.SMTP_PORT) || 587,
+  secure: false, // use true for port 465; port 587 will use STARTTLS
   auth: {
     user: process.env.SMTP_USER!,
     pass: process.env.SMTP_PASS!,
   },
+  // timeouts to avoid long blocking waits in production
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 10000,
 });
+
+// Verify transporter at startup and log detailed errors to aid debugging
+transporter.verify()
+  .then(() => {
+    console.log('SMTP transporter verified: ready to send messages');
+  })
+  .catch((err: any) => {
+    console.error('SMTP transporter verification failed:', err);
+  });
 
 interface SendEmailOptions {
   to: string;
@@ -38,7 +51,8 @@ export const sendEmail = async ({
     console.log("Email sent successfully:", info.messageId);
     return info;
   } catch (error: any) {
-    console.error("❌ Email sending failed:", error.message);
+    // Log full error object (not just message) so Render logs include codes/timeouts
+    console.error('❌ Email sending failed:', error);
     throw error;
   }
 };
