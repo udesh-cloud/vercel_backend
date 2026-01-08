@@ -9,7 +9,17 @@ function createClientInstance(): Redis | null {
 
   client = new Redis(url, {
     maxRetriesPerRequest: 5,
-    enableOfflineQueue: false,
+    // Allow commands to be queued while Redis is offline so the app
+    // doesn't throw when Redis is temporarily unavailable.
+    enableOfflineQueue: true,
+    // Use lazyConnect so the client won't actively try to connect
+    // until the first command is issued (helps in serverless environments).
+    lazyConnect: true,
+    // Optional: retry strategy to reconnect automatically
+    retryStrategy(times) {
+      const delay = Math.min(times * 50, 2000);
+      return delay;
+    },
   });
 
   client.on("connect", () => {
