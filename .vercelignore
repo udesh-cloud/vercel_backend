@@ -1,0 +1,16 @@
+node_modules
+uploads
+.env
+.env.local
+.env.production
+.env.development
+*.log
+.git
+dist
+*.md
+README.md
+db
+supabase
+scripts
+render.yaml
+

@@ -84,8 +84,13 @@ app.use('/api/uploads', uploadsRoutes);
 // Hackathon Management Routes
 app.use('/api/admin/hackathons', hackathonRoutes);
 
-// Start Server
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-  console.log(`Frontend URL for CORS: ${process.env.FRONTEND_URL}`);
-});
+// Start Server (only in local/development - not on Vercel)
+if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+    console.log(`Frontend URL for CORS: ${process.env.FRONTEND_URL}`);
+  });
+}
+
+// Export app for Vercel serverless and for imports
+export default app;
